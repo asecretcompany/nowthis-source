@@ -225,7 +225,11 @@ enum CalendarReceiptKey {
     }
 
     static func claim(_ event: CalendarEventReceipt) throws -> String {
-        try claims(event.scope.id) + tuple([event.bindingID.uuidString, event.target.href])
+        try claim(scope: event.scope.id, binding: event.bindingID, href: event.target.href)
+    }
+
+    static func claim(scope: String, binding: UUID, href: String) throws -> String {
+        try claims(scope) + tuple([binding.uuidString, href])
     }
 
     static func digest(_ data: Data) -> String {
@@ -341,6 +345,17 @@ enum CalendarReceiptStore {
         let keys = try context.fetch(query).map(\.id)
         guard keys.count <= maximumEvents, Set(keys).count == keys.count else { throw Held() }
         return keys
+    }
+
+    /// The resource claim points directly to the managed receipt, independently of the number of overdue tasks.
+    static func agendaReceipt(href: String, destination: CalendarDestinationReceipt,
+                              in context: ModelContext) throws -> CalendarEventReceipt? {
+        let claimID = try CalendarReceiptKey.claim(scope: destination.scope.id, binding: destination.id, href: href)
+        guard let claim = try exact(claimID, in: context), let eventKey = claim.lastCTag,
+              claim.syncToken?.utf8.elementsEqual(href.utf8) == true,
+              let receipt = try managedEvent(key: eventKey, destination: destination, in: context),
+              receipt.target.href.utf8.elementsEqual(href.utf8) else { return nil }
+        return receipt
     }
 
     static func managedEvent(key: String, destination: CalendarDestinationReceipt, taskIDs: Set<String>? = nil,

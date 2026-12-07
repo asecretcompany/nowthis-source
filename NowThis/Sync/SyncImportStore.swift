@@ -41,9 +41,10 @@ final class SyncImportStore {
             // replacing dirty content or suppressing a changed-content comparison.
             let hrefChanged = task.remoteHref != resource.href
             if hrefChanged { task.remoteHref = resource.href; task.isLocalOnly = false }
-            // This return value describes content changes; the transaction still
-            // saves accepted href metadata when the body itself is unchanged.
-            guard !task.isDirty, task.etag != resource.etag else { return false }
+            let seriesChanged = (resource.shape == .recurringSeries && !task.isCalDAVSeriesReadOnly)
+                || (resource.shape == .singleTask && task.isCalDAVSeriesReadOnly)
+            if seriesChanged { task.calDAVSeriesReadOnly = resource.shape == .recurringSeries ? true : nil }
+            guard !task.isDirty, task.etag != resource.etag || seriesChanged else { return seriesChanged }
             try applyFields(todo, to: task, scope: list)
             task.etag = resource.etag
             task.remoteHref = resource.href
@@ -55,6 +56,7 @@ final class SyncImportStore {
         context.insert(task)
         try applyFields(todo, to: task, scope: list)
         task.etag = resource.etag; task.remoteHref = resource.href
+        if resource.shape == .recurringSeries { task.calDAVSeriesReadOnly = true }
         task.isDirty = false; task.taskList = list
         context.insert(task); uidMap[todo.uid] = task
         return true
@@ -75,7 +77,8 @@ final class SyncImportStore {
         task.title = data.summary; task.notes = data.description ?? ""
         if let status = data.status { task.status = TaskStatus(rawValue: status) ?? .needsAction }
         task.priorityRaw = data.priority; task.percentComplete = data.percentComplete
-        let startWasWithheld = SyncEngine.startWasWithheldFromServer(task)
+        let startWasWithheld = ICalendarSerializer.omitsStart(startDate: task.startDate, dueDate: task.dueDate,
+            isDueDateOnly: task.isDueDateOnly, isStartDateOnly: task.isStartDateOnly, opaqueState: opaque ?? .empty)
         task.dueDate = data.dueDate; task.isDueDateOnly = data.isDueDateOnly
         if data.startDate != nil || !startWasWithheld {
             task.startDate = data.startDate; task.isStartDateOnly = data.isStartDateOnly

@@ -23,6 +23,7 @@ struct TaskGlanceData: Equatable, Identifiable {
     let priority: TaskPriority
     let dueDate: Date?
     let isDueDateOnly: Bool
+    let isCalDAVSeriesReadOnly: Bool
 
     /// Builds a snapshot from a live task, or `nil` if its backing row has been
     /// invalidated. Callers treat `nil` as "this task is gone — render nothing".
@@ -34,6 +35,7 @@ struct TaskGlanceData: Equatable, Identifiable {
         self.priority = task.priority
         self.dueDate = task.dueDate
         self.isDueDateOnly = task.isDueDateOnly
+        self.isCalDAVSeriesReadOnly = task.isCalDAVSeriesReadOnly
     }
 
     func spokenAllDayDueDate(timeZone: TimeZone = .current) -> String? {

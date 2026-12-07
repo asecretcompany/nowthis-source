@@ -86,4 +86,28 @@ struct AccountSetupUXTests {
         let result = AccountSetupHelper.shouldShowLoginSections(serverURL: "cloud.example.com")
         #expect(result == true)
     }
+
+    @Test("CalDAV connect requires a valid HTTPS address and both credentials")
+    func calDAVConnectRequiresEndpointAndCredentials() {
+        #expect(AccountSetupHelper.canConnectCalDAV(serverURL: "https://dav.example.com/radicale/", username: "alice", password: "token", isConnecting: false))
+        #expect(!AccountSetupHelper.canConnectCalDAV(serverURL: "http://dav.example.com", username: "alice", password: "token", isConnecting: false))
+        #expect(!AccountSetupHelper.canConnectCalDAV(serverURL: "https://dav.example.com", username: " ", password: "token", isConnecting: false))
+        #expect(!AccountSetupHelper.canConnectCalDAV(serverURL: "https://dav.example.com", username: "alice", password: "", isConnecting: false))
+        #expect(!AccountSetupHelper.canConnectCalDAV(serverURL: "https://dav.example.com", username: "alice", password: "token", isConnecting: true))
+    }
+
+    @Test("CalDAV verification is bound to exact UTF-8 credential bytes")
+    func calDAVDraftVerificationUsesExactBytes() {
+        let composed = "caf\u{00E9}"
+        let decomposed = "cafe\u{0301}"
+        #expect(composed == decomposed)
+        #expect(!AccountSetupHelper.calDAVDraftMatches(
+            serverURL: "https://dav.example.com", username: "alice", password: decomposed,
+            verifiedServerURL: "https://dav.example.com", verifiedUsername: "alice", verifiedPassword: composed
+        ))
+        #expect(AccountSetupHelper.calDAVDraftMatches(
+            serverURL: "https://dav.example.com", username: "alice", password: composed,
+            verifiedServerURL: "https://dav.example.com", verifiedUsername: "alice", verifiedPassword: composed
+        ))
+    }
 }

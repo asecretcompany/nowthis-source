@@ -1,7 +1,7 @@
 import Observation
 
 struct SyncProgress: Sendable, Equatable {
-    enum Stage: Sendable, Equatable {
+    enum Stage: String, Sendable, Equatable {
         case discovering
         case inventory
         case downloading

@@ -7,6 +7,7 @@ import SwiftData
 struct NowThisWidgetBundle: WidgetBundle {
     var body: some Widget {
         NowThisTaskWidget()
+        NewTaskControl()
     }
 }
 
@@ -39,11 +40,6 @@ struct WidgetTaskItem: Identifiable {
     let dueDate: Date?
     let isDueDateOnly: Bool
     let listName: String
-
-    func spokenAllDayDueDate(timeZone: TimeZone) -> String? {
-        guard isDueDateOnly, let dueDate else { return nil }
-        return DueDateFormatter.accessibilityLabel(dueDate, isDateOnly: isDueDateOnly, timeZone: timeZone)
-    }
 }
 
 // MARK: - Timeline Provider
@@ -316,7 +312,9 @@ private struct MediumTaskRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(taskRowAccessibilityLabel(title: task.title, isCompleted: task.isCompleted))
-        .accessibilityValue(task.spokenAllDayDueDate(timeZone: timeZone) ?? "")
+        .accessibilityValue(DueDateFormatter.accessibilityLabel(
+            for: task.dueDate, isDateOnly: task.isDueDateOnly, timeZone: timeZone
+        ) ?? "")
         .accessibilityHint(task.isCompleted ? "Double tap to mark as incomplete" : "Double tap to complete")
     }
 }
@@ -412,7 +410,9 @@ private struct LargeTaskRow: View {
             title: task.title, isCompleted: task.isCompleted,
             priorityName: task.priority == .none ? nil : task.priority.label
         ))
-        .accessibilityValue(task.spokenAllDayDueDate(timeZone: timeZone) ?? "")
+        .accessibilityValue(DueDateFormatter.accessibilityLabel(
+            for: task.dueDate, isDateOnly: task.isDueDateOnly, timeZone: timeZone
+        ) ?? "")
         .accessibilityHint(task.isCompleted ? "Double tap to mark as incomplete" : "Double tap to complete")
     }
 

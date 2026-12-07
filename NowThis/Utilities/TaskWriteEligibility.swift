@@ -18,8 +18,16 @@ struct TaskWriteEligibility {
             comment: "Shown when a task cannot be added to a read-only list. The creation draft stays available.")
     }
 
+    nonisolated static var seriesReadOnlyMessage: LocalizedStringResource {
+        LocalizedStringResource(
+            "task.series.readOnly",
+            defaultValue: "This task belongs to a repeating series with saved occurrences. Open Task Details to see available edits.",
+            comment: "Shown when a regular task action is refused for an imported repeating series.")
+    }
+
     enum Refusal: Error, Equatable {
         case readOnly
+        case seriesReadOnly
         case taskUnavailable
         case listUnavailable
         case targetChanged
@@ -122,6 +130,9 @@ struct TaskWriteEligibility {
         for row in rows {
             guard let stored = storedByID[row.persistentModelID], !stored.isDeletedLocally else {
                 throw Refusal.taskUnavailable
+            }
+            guard !stored.isCalDAVSeriesReadOnly, !row.isCalDAVSeriesReadOnly else {
+                throw Refusal.seriesReadOnly
             }
             if let listID = stored.taskList?.persistentModelID { listIDs.insert(listID) }
         }
@@ -279,6 +290,9 @@ extension TaskWriteEligibility {
                   row.taskList?.persistentModelID == stored.taskList?.persistentModelID,
                   row.parentTask?.persistentModelID == stored.parentTask?.persistentModelID else {
                 throw Refusal.targetChanged
+            }
+            guard !stored.isCalDAVSeriesReadOnly, !row.isCalDAVSeriesReadOnly else {
+                throw Refusal.seriesReadOnly
             }
             let parentID = stored.parentTask?.persistentModelID
             if id == rootID {

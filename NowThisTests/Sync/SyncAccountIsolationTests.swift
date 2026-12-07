@@ -46,6 +46,56 @@ struct SyncAccountIsolationTests {
         #expect(scheduler.lastSyncDate == nil, "A partial run must not advance overall success")
         #expect(scheduler.lastSyncFailure?.category == .server)
     }
+    @Test("The scheduler uses a CalDAV account's saved credential to upload tasks", arguments: [false, true])
+    @MainActor
+    func genericAccountUsesSavedCredentials(readOnly: Bool) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = "generic-dav-" + UUID().uuidString.lowercased() + ".invalid"
+        let origin = "https://" + host
+        let account = ServerAccount(displayName: "Personal DAV", serverBaseURL: origin + "/dav/",
+            username: "fixture", mode: .caldav)
+        account.calDAVIdentityURL = origin + "/principal/"
+        container.mainContext.insert(account)
+        let list = TaskList(serverURL: origin + "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        container.mainContext.insert(list)
+        let task = TaskItem(uid: "pending", title: "Write this task")
+        task.taskList = list
+        task.isDirty = true
+        container.mainContext.insert(task)
+        try container.mainContext.save()
+
+        var discovery = DAVSyncScenario.discovery(paths: ["/one/"])
+        discovery[0].body = discovery[0].body.replacingOccurrences(of: "/remote.php/dav/", with: "/dav/")
+        if readOnly {
+            discovery[2].body = discovery[2].body.replacingOccurrences(of: "<cs:getctag>c1</cs:getctag>", with:
+                "<cs:getctag>c1</cs:getctag><d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>")
+        }
+        var responses = discovery + [.init(body: DAVSyncScenario.manifest(count: 0))]
+        if !readOnly {
+            responses.append(.init(status: 201, body: "", headers: ["ETag": "\"uploaded\""]))
+        }
+        let encodedAuth = Data("fixture:app-password".utf8).base64EncodedString()
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: responses,
+            authorizationLabels: ["Basic " + encodedAuth: "expected"])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: configuration,
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        let scheduler = SyncScheduler(syncEngine: engine,
+            keychainManager: DAVSyncScenario.keychain(accountID: account.id, password: "app-password"),
+            onWidgetReload: {})
+
+        await scheduler.syncNow(modelContext: container.mainContext)
+
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.prefix(3).map(\.method) == ["PROPFIND", "PROPFIND", "PROPFIND"])
+        #expect(requests.allSatisfy { $0.authorizationLabel == "expected" })
+        let stored = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(stored.taskList?.isReadOnly == readOnly)
+        #expect(stored.isDirty == readOnly)
+        #expect(requests.filter { $0.method == "PUT" }.count == (readOnly ? 0 : 1))
+        #expect(requests.dropFirst(3).allSatisfy { $0.path == "/one" || $0.path.hasPrefix("/one/") })
+    }
+
     @Test("Edits during a paused upload queue one follow-up run")
     @MainActor
     func editedDuringSyncQueuesDrain() async throws {

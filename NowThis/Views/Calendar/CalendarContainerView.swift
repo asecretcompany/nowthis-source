@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import EventKit
 
 /// Container view that coordinates month/week calendar views.
 ///
@@ -33,8 +34,18 @@ struct CalendarContainerView: View {
 
     @State private var taskLists: [TaskList] = []
 
+    @StateObject private var permissions = CalendarPermissionManager()
+    @AppStorage("agenda.selectedCalendarIDs") private var calendarSelection = Data()
+    @State private var choosingCalendars = false
+    @State private var agendaRevision = 0
+    @State private var agendaReader = DeviceAgendaReader()
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var selectedCalendarIDs: Set<String> {
+        (try? JSONDecoder().decode(Set<String>.self, from: calendarSelection)) ?? []
+    }
+
     @State private var selectedDate = Date()
-    @State private var displayedMonth = Date()
     @State private var monthTodayRequest = 0
     @State private var viewMode: ViewMode = .month
     @State private var selectedListID: String?
@@ -62,6 +73,14 @@ struct CalendarContainerView: View {
                     HStack(spacing: 12) {
                         listScope
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            permissions.refreshStatus()
+                            choosingCalendars = true
+                        } label: {
+                            Label("Choose Calendars", systemImage: "calendar.badge.checkmark")
+                                .labelStyle(.iconOnly)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
                         todayButton
                     }
                     .padding(.horizontal, 16)
@@ -73,7 +92,6 @@ struct CalendarContainerView: View {
                             let month = CalendarMonthView(
                                 tasks: tasks,
                                 selectedDate: $selectedDate,
-                                displayedMonth: $displayedMonth,
                                 projection: projection
                             )
                             // A tall grid can push the controls above the safe area in landscape.
@@ -83,7 +101,7 @@ struct CalendarContainerView: View {
                                     ScrollView { month }
                                         .onChange(of: monthTodayRequest) {
                                             withAnimation {
-                                                scroll.scrollTo(Calendar.current.startOfDay(for: selectedDate))
+                                                scroll.scrollTo(Calendar.current.startOfDay(for: selectedDate), anchor: .center)
                                             }
                                         }
                                 }
@@ -92,7 +110,6 @@ struct CalendarContainerView: View {
                             CalendarWeekView(
                                 tasks: tasks,
                                 selectedDate: $selectedDate,
-                                displayedMonth: $displayedMonth,
                                 projection: projection
                             )
                         }
@@ -105,7 +122,9 @@ struct CalendarContainerView: View {
                     // Day detail inline
                     CalendarDayDetailView(
                         date: selectedDate,
-                        projection: projection
+                        projection: projection,
+                        selectedCalendars: permissions.hasAccess ? selectedCalendarIDs : [],
+                        revision: agendaRevision, reader: agendaReader
                     )
                 }
             }
@@ -113,6 +132,27 @@ struct CalendarContainerView: View {
             .navigationTitle("Calendar")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
+            .onChange(of: scenePhase) {
+                if scenePhase == .active {
+                    permissions.refreshStatus()
+                    agendaRevision += 1
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+                permissions.refreshStatus()
+                agendaRevision += 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: CalendarMirrorState.didCommit)) { _ in
+                agendaRevision += 1
+            }
+            .sheet(isPresented: $choosingCalendars) {
+                DeviceCalendarPicker(permissions: permissions, selection: Binding {
+                    selectedCalendarIDs
+                } set: { ids in
+                    if let encoded = try? JSONEncoder().encode(ids) { calendarSelection = encoded }
+                })
+                .blocksTaskLinks()
+            }
             .sheet(item: $addSelection) { selection in
                 QuickAddView(defaultList: nil, calendarSelection: selection)
             }
@@ -168,7 +208,6 @@ struct CalendarContainerView: View {
             let today = Date()
             withAnimation {
                 selectedDate = today
-                displayedMonth = today
                 // The selected day may already be today, with its row scrolled away.
                 if viewMode == .month {
                     monthTodayRequest += 1
@@ -256,5 +295,67 @@ private struct CalendarScopedTasks<Content: View>: View {
                 descriptor: FetchDescriptor(predicate: CalendarContainerView.taskQueryPredicate(listID: listID),
                     sortBy: [SortDescriptor(\TaskItem.dueDate)]),
                 scope: listID ?? "all", listID: listID) { tasks = $0 })
+    }
+}
+
+private struct DeviceCalendarPicker: View {
+    @ObservedObject var permissions: CalendarPermissionManager
+    @Binding var selection: Set<String>
+    @State private var fullAccessDeclined = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if permissions.hasAccess {
+                    #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
+                    CalendarAgendaFixtureControl(permissions: permissions)
+                    #endif
+                    let calendars = permissions.eventStore.calendars(for: .event)
+                    if calendars.isEmpty { Text("No Calendars Available") }
+                    ForEach(calendars, id: \.calendarIdentifier) { calendar in
+                        let id = calendar.calendarIdentifier
+                        let selected = selection.contains(id)
+                        Button {
+                            var updated = selection
+                            if selected { updated.remove(id) } else { updated.insert(id) }
+                            selection = updated
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: calendar.title)
+                                    if let sourceName = calendar.source?.title {
+                                        Text(verbatim: sourceName).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .foregroundStyle(.primary)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                } else {
+                    // EventKit can still report notDetermined for write-only access after full access was declined.
+                    let status = permissions.authorizationStatus
+                    if fullAccessDeclined && status == .notDetermined {
+                        Text("Full calendar access was not granted.")
+                    } else {
+                        Text(permissions.statusDescription)
+                    }
+                    if status == .notDetermined || status == .writeOnly {
+                        Button("Allow Calendar Access") {
+                            Task { fullAccessDeclined = !(await permissions.requestAccess()) }
+                        }
+                    } else if status == .denied,
+                              let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link("Settings", destination: url)
+                    }
+                }
+            }
+            .navigationTitle("Choose Calendars")
+            .toolbar { Button("Done") { dismiss() } }
+        }
     }
 }

@@ -17,6 +17,7 @@ import WidgetKit
 /// Snapshotting at row-build time — while the parent's `@Query` still
 /// guarantees validity — removes that window entirely.
 struct TaskRowData: Equatable {
+    let id: String
     let title: String
     let descriptionText: String?
     let status: TaskStatus
@@ -31,19 +32,21 @@ struct TaskRowData: Equatable {
     let subtasksCompleted: Int
     let subtasksTotal: Int
     let hasRecurrence: Bool
+    let isCalDAVSeriesReadOnly: Bool
 
     /// Builds a snapshot from a live task, or `nil` if the task's backing row
     /// has been invalidated (deleted from the store, directly or by cascade).
     /// Reading a property of an invalidated `PersistentModel` traps in
     /// SwiftData, so we refuse to read one whose `modelContext` is gone.
     /// Callers treat `nil` as "row is gone — render nothing".
-    init?(task: TaskItem, progress: TaskHierarchyProgress? = nil) {
+    init?(task: TaskItem, progress: TaskHierarchyProgress? = nil, displayedDueDate: Date? = nil) {
         guard task.modelContext != nil else { return nil }
+        self.id = task.id
         self.title = task.title
         self.descriptionText = task.descriptionText
         self.status = task.status
         self.priority = task.priority
-        self.dueDate = task.dueDate
+        self.dueDate = displayedDueDate ?? task.dueDate
         self.isDueDateOnly = task.isDueDateOnly
         let firstTag = task.tags.first
         self.firstTagName = firstTag?.name
@@ -52,7 +55,74 @@ struct TaskRowData: Equatable {
         let descendantProgress = progress ?? Self.aggregatedProgress(of: task)
         self.subtasksCompleted = descendantProgress.completed
         self.subtasksTotal = descendantProgress.total
-        self.hasRecurrence = task.recurrenceRule != nil
+        self.isCalDAVSeriesReadOnly = task.isCalDAVSeriesReadOnly
+        self.hasRecurrence = task.recurrenceRule != nil || isCalDAVSeriesReadOnly
+    }
+
+    init(previewTitle: String, notes: String? = nil, dueDate: Date? = nil, tag: String? = nil) {
+        id = previewTitle
+        title = previewTitle
+        descriptionText = notes
+        status = .needsAction
+        priority = dueDate == nil ? .none : .high
+        self.dueDate = dueDate
+        isDueDateOnly = false
+        firstTagName = tag
+        firstTagColorHex = nil
+        directSubtaskCount = dueDate == nil ? 0 : 2
+        subtasksCompleted = dueDate == nil ? 0 : 1
+        subtasksTotal = directSubtaskCount
+        hasRecurrence = dueDate != nil
+        isCalDAVSeriesReadOnly = false
+    }
+
+    var isOverdue: Bool {
+        guard status != .completed, let dueDate else { return false }
+        return DueDateHelper.isOverdue(dueDate: dueDate, isDateOnly: isDueDateOnly)
+    }
+
+    func spokenDueDate(_ due: Date) -> String {
+        String(localized: "tasks.row.a11y.due",
+               defaultValue: "Due \(DueDateFormatter.accessibilityLabel(due, isDateOnly: isDueDateOnly))",
+               comment: "Appended after the task title into the task row's VoiceOver label; the interpolated value is the already-localized due-date accessibility text.")
+    }
+
+    var spokenPriority: String {
+        String(localized: "tasks.row.a11y.priority",
+               defaultValue: "Priority \(priority.displayName)",
+               comment: "Appended after the task title into the task row's VoiceOver label; the interpolated value is the already-localized priority name.")
+    }
+
+    func compactAccessibilityLabel(settings: CompactTaskRows.Settings, includeCompleted: Bool) -> String {
+        var details = [title]
+        if includeCompleted && status == .completed {
+            details.append(String(localized: "Completed"))
+        }
+        for field in settings.enabledFields {
+            switch field {
+            case .dueDate:
+                if let dueDate {
+                    details.append(spokenDueDate(dueDate))
+                    if isOverdue { details.append(String(localized: "Overdue")) }
+                }
+            case .note:
+                break
+            case .tag:
+                if let firstTagName { details.append(String(localized: "Tag \(firstTagName)")) }
+            case .priority:
+                if priority != .none { details.append(spokenPriority) }
+            case .recurrence:
+                if hasRecurrence { details.append(String(localized: "Repeats")) }
+            case .subtaskProgress:
+                if subtasksTotal > 0 {
+                    details.append(SubtaskProgressRing.spokenProgress(completed: subtasksCompleted, total: subtasksTotal))
+                }
+            }
+        }
+        if settings.enabled.contains(.note), let descriptionText, !descriptionText.isEmpty {
+            details.append(descriptionText)
+        }
+        return details.joined(separator: ", ")
     }
 
     /// A guarded iterative walk tolerates malformed cycles and very deep server hierarchies.
@@ -64,6 +134,20 @@ struct TaskRowData: Equatable {
         )
     }
 
+}
+
+/// Supplied only by a task list that can display a durable result and Undo.
+struct BatchRowActions {
+    var selected: Set<String>?
+    var toggle: (String) -> Void
+    var run: (String, TaskBatchEdit) -> Void
+    var manage: () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var taskBatchReceipt: Binding<TaskBatchReceipt?> = .constant(nil)
+    @Entry var batchRowActions: BatchRowActions? = nil
+    @Entry var compactTaskRows: CompactTaskRows.Settings? = nil
 }
 
 /// A single task row with checkbox, title, metadata badges, and swipe actions.
@@ -81,6 +165,9 @@ struct TaskRowData: Equatable {
 /// - Context menu for quick actions
 struct TaskRowView: View {
 
+    @Environment(\.batchRowActions) private var batchActions
+    @Environment(\.compactTaskRows) private var compactRows
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let data: TaskRowData
     let task: TaskItem
     @Environment(\.modelContext) private var modelContext
@@ -99,26 +186,104 @@ struct TaskRowView: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                CheckboxButton(
-                    isCompleted: showCompletedVisuals,
-                    isAnimatingCompletion: completionCoordinator.isAnimating,
-                    priority: data.priority
-                ) {
-                    toggleCompletion()
+        if data.isCalDAVSeriesReadOnly {
+            seriesRow
+        } else if let actions = batchActions, let selected = actions.selected {
+            let isSelected = selected.contains(data.id)
+            Button { actions.toggle(data.id) } label: {
+                if let compactRows {
+                    HStack(spacing: 4) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .frame(width: 44, height: 44)
+                            .accessibilityHidden(true)
+                        CompactTaskRowContent(data: data, settings: compactRows)
+                    }
+                    .padding(.vertical, compactRows.taskSpacing.padding)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 12) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        TaskInfoColumn(data: data, isCompletingAnimation: false)
+                        Spacer()
+                        MetadataBadges(data: data)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 4)
                 }
-
-                TaskInfoColumn(data: data, isCompletingAnimation: completionCoordinator.isAnimating)
-
-                Spacer(minLength: 4)
-
-                MetadataBadges(data: data)
             }
-            .padding(.vertical, 4)
-            .opacity(completionCoordinator.isAnimating ? 0.4 : 1.0)
-            .animation(.easeInOut(duration: 0.3), value: completionCoordinator.isAnimating)
+            .buttonStyle(.plain)
+            .accessibilityLabel(compactRows.map { data.compactAccessibilityLabel(settings: $0, includeCompleted: true) }
+                                ?? taskAccessibilityLabel)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        } else {
+            ordinaryRow
         }
+    }
+
+    private var seriesRow: some View {
+        Button(action: onTap) {
+            HStack(spacing: 4) {
+                Image(systemName: "lock")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44)
+                    .accessibilityHidden(true)
+                if let compactRows {
+                    CompactTaskRowContent(data: data, settings: compactRows)
+                } else {
+                    TaskInfoColumn(data: data, isCompletingAnimation: false)
+                    Spacer(minLength: 4)
+                    MetadataBadges(data: data)
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(.vertical, compactRows?.taskSpacing.padding ?? 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(seriesAccessibilityLabel)
+    }
+
+    private var seriesAccessibilityLabel: String {
+        let label = compactRows.map { data.compactAccessibilityLabel(settings: $0, includeCompleted: true) }
+            ?? taskAccessibilityLabel
+        let series = String(localized: "task.series.label", defaultValue: "Read-only series",
+                            comment: "Label for an imported repeating task with saved occurrences.")
+        return [label, series].joined(separator: ", ")
+    }
+
+    private var ordinaryRow: some View {
+        Group {
+            if let compactRows {
+                HStack(spacing: 4) {
+                    // The completion and detail buttons are siblings with separate hit regions.
+                    // VoiceOver can complete from the combined row’s custom actions.
+                    checkbox(compact: true).accessibilityHidden(true)
+                    detailButton {
+                        CompactTaskRowContent(data: data, settings: compactRows,
+                                              isCompletingAnimation: completionCoordinator.isAnimating)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .padding(.vertical, compactRows.taskSpacing.padding)
+            } else {
+                HStack(spacing: 4) {
+                    checkbox(compact: false).accessibilityHidden(true)
+                    detailButton {
+                        HStack(spacing: 12) {
+                            TaskInfoColumn(data: data, isCompletingAnimation: completionCoordinator.isAnimating)
+                            Spacer(minLength: 4)
+                            MetadataBadges(data: data)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .opacity(completionCoordinator.isAnimating ? 0.4 : 1.0)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: completionCoordinator.isAnimating)
         .buttonStyle(.plain)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
@@ -142,6 +307,9 @@ struct TaskRowView: View {
             .tint(.red)
         }
         .contextMenu {
+            if let actions = batchActions {
+                PersonalQuickActionMenu(run: { actions.run(data.id, $0) }, manage: actions.manage)
+            }
             TaskContextMenu(
                 data: data,
                 task: task,
@@ -185,32 +353,42 @@ struct TaskRowView: View {
         } message: {
             if let error = completionCoordinator.completionError { Text(error.localizedStringResource) }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(taskAccessibilityLabel)
-        .accessibilityValue(data.status == .completed ? "Completed" : "Incomplete")
-        .accessibilityHint("Double tap to view details")
-        .accessibilityAction(named: data.status == .completed
-                             ? String(localized: "tasks.row.a11y.markIncomplete",
-                                      defaultValue: "Mark incomplete",
-                                      comment: "VoiceOver rotor action that reopens a completed task. Spoken, not shown — sentence case, unlike the visible 'Reopen' swipe action and the 'Mark Incomplete' context-menu item, which are three renderings of one action.")
-                             : String(localized: "tasks.row.a11y.markComplete",
-                                      defaultValue: "Mark complete",
-                                      comment: "VoiceOver rotor action that completes a task. Spoken, not shown — sentence case, unlike the visible 'Complete' swipe action and the 'Mark Complete' context-menu item, which are three renderings of one action.")) {
-            toggleCompletion()
-        }
-        .accessibilityAction(named: "Delete") {
-            deleteTask()
-        }
-        // The menu's Move to List…, which the combined row otherwise hides from VoiceOver.
-        .accessibilityActions {
-            if MoveDestinations.canMove(task) {
-                Button {
-                    moveRequest = MoveToListRequest(task: task)
-                } label: {
-                    Text("Move to List…", comment: "Context-menu item on a task that opens a picker to move the task, with its subtasks, to a different list.")
+    }
+
+    private func detailButton<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        Button(action: onTap, label: content)
+            .accessibilityElement(children: compactRows == nil ? .combine : .ignore)
+            .accessibilityLabel(compactRows.map { data.compactAccessibilityLabel(settings: $0, includeCompleted: false) }
+                                ?? taskAccessibilityLabel)
+            .accessibilityValue(data.status == .completed ? "Completed" : "Incomplete")
+            .accessibilityHint("Double tap to view details")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default) { onTap() }
+            .accessibilityAction(named: data.status == .completed
+                                 ? String(localized: "tasks.row.a11y.markIncomplete",
+                                          defaultValue: "Mark incomplete",
+                                          comment: "VoiceOver rotor action that reopens a completed task. Spoken, not shown — sentence case, unlike the visible 'Reopen' swipe action and the 'Mark Incomplete' context-menu item, which are three renderings of one action.")
+                                 : String(localized: "tasks.row.a11y.markComplete",
+                                          defaultValue: "Mark complete",
+                                          comment: "VoiceOver rotor action that completes a task. Spoken, not shown — sentence case, unlike the visible 'Complete' swipe action and the 'Mark Complete' context-menu item, which are three renderings of one action.")) {
+                toggleCompletion()
+            }
+            .accessibilityAction(named: "Delete") {
+                deleteTask()
+            }
+            // The menu's Move to List…, which the combined row otherwise hides from VoiceOver.
+            .accessibilityActions {
+                if let actions = batchActions {
+                    PersonalQuickActionButtons(run: { actions.run(data.id, $0) }, manage: actions.manage)
+                }
+                if MoveDestinations.canMove(task) {
+                    Button {
+                        moveRequest = MoveToListRequest(task: task)
+                    } label: {
+                        Text("Move to List…", comment: "Context-menu item on a task that opens a picker to move the task, with its subtasks, to a different list.")
+                    }
                 }
             }
-        }
     }
 
     // MARK: - Actions
@@ -227,7 +405,7 @@ struct TaskRowView: View {
     }
 
     private func toggleCompletion() {
-        completionCoordinator.toggle(task, save: {
+        completionCoordinator.toggle(task, reduceMotion: reduceMotion, save: {
             try ReminderSchedulingJournal.saveTaskChanges(in: modelContext)
         }, errorState: errorState, requestReconcile: {
             try ReminderScheduler.requestReconcileOrThrow(modelContext: modelContext)
@@ -297,16 +475,10 @@ struct TaskRowView: View {
                 comment: "Appended after the task title into the task row's VoiceOver label when the task is completed."))
         }
         if let due = data.dueDate {
-            parts.append(String(
-                localized: "tasks.row.a11y.due",
-                defaultValue: "Due \(DueDateFormatter.accessibilityLabel(due, isDateOnly: data.isDueDateOnly))",
-                comment: "Appended after the task title into the task row's VoiceOver label; the interpolated value is the already-localized due-date accessibility text."))
+            parts.append(data.spokenDueDate(due))
         }
         if data.priority != TaskPriority.none {
-            parts.append(String(
-                localized: "tasks.row.a11y.priority",
-                defaultValue: "Priority \(data.priority.displayName)",
-                comment: "Appended after the task title into the task row's VoiceOver label; the interpolated value is the already-localized priority name."))
+            parts.append(data.spokenPriority)
         }
         let subtaskCount = data.directSubtaskCount
         if subtaskCount > 0 {
@@ -317,6 +489,12 @@ struct TaskRowView: View {
         }
         return parts.joined(separator: ", ")
     }
+
+    private func checkbox(compact: Bool) -> some View {
+        CheckboxButton(isCompleted: showCompletedVisuals, isAnimatingCompletion: completionCoordinator.isAnimating,
+                       priority: compact ? .none : data.priority, action: toggleCompletion)
+    }
+
 }
 
 // MARK: - Checkbox
@@ -327,12 +505,13 @@ private struct CheckboxButton: View {
     let priority: TaskPriority
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var checkScale: CGFloat = 1.0
 
     var body: some View {
         Button(action: {
             action()
-            if !isCompleted {
+            if !isCompleted && !reduceMotion {
                 // Trigger scale-pop on completion
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.5)) {
                     checkScale = 1.3
@@ -360,7 +539,9 @@ private struct CheckboxButton: View {
                 }
             }
             .scaleEffect(checkScale)
-            .animation(.easeInOut(duration: 0.2), value: isCompleted)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isCompleted)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isCompleted ? "Completed" : "Not completed")
@@ -381,19 +562,10 @@ private struct TaskInfoColumn: View {
     let data: TaskRowData
     var isCompletingAnimation: Bool = false
 
-    /// Show completed text style during animation or when actually completed.
-    private var showCompletedStyle: Bool {
-        isCompletingAnimation || data.status == .completed
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: data.title)
-                .font(.body)
-                .strikethrough(showCompletedStyle)
-                .foregroundStyle(showCompletedStyle ? .secondary : .primary)
+            TaskRowTitle(data: data, isCompletingAnimation: isCompletingAnimation)
                 .lineLimit(2)
-                .animation(.easeInOut(duration: 0.2), value: showCompletedStyle)
 
             if let notes = data.descriptionText, !notes.isEmpty {
                 Text(verbatim: notes)
@@ -405,6 +577,21 @@ private struct TaskInfoColumn: View {
     }
 }
 
+struct TaskRowTitle: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let data: TaskRowData
+    let isCompletingAnimation: Bool
+
+    var body: some View {
+        let completed = isCompletingAnimation || data.status == .completed
+        Text(verbatim: data.title)
+            .font(.body)
+            .strikethrough(completed)
+            .foregroundStyle(completed ? .secondary : .primary)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: completed)
+    }
+}
+
 // MARK: - Metadata Badges
 
 private struct MetadataBadges: View {
@@ -412,41 +599,64 @@ private struct MetadataBadges: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            TaskRowMetadataBadge(data: data, field: .tag)
+            TaskRowMetadataBadge(data: data, field: .subtaskProgress)
+            TaskRowMetadataBadge(data: data, field: .dueDate)
+            TaskRowMetadataBadge(data: data, field: .priority)
+            TaskRowMetadataBadge(data: data, field: .recurrence)
+        }
+    }
+}
+
+struct TaskRowMetadataBadge: View {
+    let data: TaskRowData
+    let field: CompactTaskRows.Field
+    var compact = false
+
+    var body: some View {
+        switch field {
+        case .tag:
             if let tagName = data.firstTagName {
                 Text(verbatim: tagName)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(compact ? .caption2.weight(.medium) : .system(size: 10, weight: .medium))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(tagColor.opacity(0.1), in: Capsule())
                     .foregroundStyle(tagColor)
             }
 
-            if data.directSubtaskCount > 0 {
+        case .subtaskProgress:
+            if compact ? data.subtasksTotal > 0 : data.directSubtaskCount > 0 {
                 SubtaskProgressRing(
                     completed: data.subtasksCompleted,
                     total: data.subtasksTotal
                 )
             }
 
+        case .dueDate:
             if let due = data.dueDate {
                 DueDateBadge(
                     date: due,
                     isDateOnly: data.isDueDateOnly,
-                    isOverdue: DueDateHelper.isOverdue(dueDate: due, isDateOnly: data.isDueDateOnly)
+                    isOverdue: data.isOverdue
                 )
             }
 
-            if data.priority == .high {
-                Image(systemName: "exclamationmark.circle.fill")
+        case .priority:
+            if compact ? data.priority != .none : data.priority == .high {
+                Image(systemName: compact ? data.priority.icon : "exclamationmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(compact ? data.priority.color : .red)
             }
 
+        case .recurrence:
             if data.hasRecurrence {
                 Image(systemName: "repeat")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+        case .note:
+            EmptyView()
         }
     }
 

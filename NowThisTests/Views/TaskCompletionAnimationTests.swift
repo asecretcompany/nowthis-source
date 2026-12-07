@@ -114,6 +114,22 @@ struct TaskCompletionAnimationTests {
         #expect(callbackCalled == false)
     }
 
+    @Test("Reduce Motion completes without the animation delay")
+    @MainActor
+    func reduceMotionSkipsCompletionAnimation() async throws {
+        let container = try makeContainer()
+        let task = TaskItem(title: "Finish promptly")
+        container.mainContext.insert(task)
+        try container.mainContext.save()
+        let coordinator = TaskCompletionCoordinator(animationDelay: 2, onWidgetReload: {}, onCompletionDonation: { _ in })
+        coordinator.toggle(task, reduceMotion: true) {}
+        #expect(!coordinator.isAnimating)
+        for _ in 0..<100 where task.status != .completed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(task.status == .completed)
+    }
+
     @Test("Status changes to completed after the animation delay")
     @MainActor
     func statusChangesAfterDelay() async throws {

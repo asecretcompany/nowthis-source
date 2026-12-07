@@ -9,12 +9,15 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
         var calendarData = ""
         var displayName = ""
         var ctag = ""
+        var isCollection = false
         var isCalendar = false
         var isVTODOSupported = false
         var veventComponentCount = 0
         var calendarColor = ""
         var currentUserPrincipal = ""
         var calendarHomeSet = ""
+        var currentUserPrincipalHrefCount = 0
+        var calendarHomeHrefCount = 0
         var syncToken = ""
         var deletedAt = ""
         var creationID = ""
@@ -27,6 +30,13 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
         var propstatStatusCodes: [Int] = []
         var propertyOccurrences: [String: Int] = [:]
         var hrefOccurrences = 0
+
+        /// RFC 4791 §5.2.3 allows all component types when a calendar has no
+        /// component-set property. A missing propstat gives no such evidence.
+        var usesDefaultCalendarComponents: Bool {
+            isCalendar && propertyStatus("resourcetype") == 200
+                && propertyStatus("supported-calendar-component-set", namespace: "urn:ietf:params:xml:ns:caldav") == 404
+        }
 
         func propertyStatus(_ name: String, namespace: String = "DAV:") -> Int? {
             propertyStatusCodes["{\(namespace)}\(name)"]
@@ -83,6 +93,20 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
         guard parser.parse(), rootIsMultistatus, !invalidStructure else {
             throw CalDAVError.invalidResponse
         }
+        if let log = SyncLog.current {
+            var itemStatuses: [Int: Int] = [:]
+            var propertyStatuses: [Int: Int] = [:]
+            for resource in resources {
+                if let status = resource.responseStatusCode, (100...599).contains(status) {
+                    itemStatuses[status, default: 0] += 1
+                }
+                for status in resource.propstatStatusCodes where (100...599).contains(status) {
+                    propertyStatuses[status, default: 0] += 1
+                }
+            }
+            log.record(.multistatus(items: resources.count, itemStatuses: itemStatuses,
+                                    propertyStatuses: propertyStatuses))
+        }
         return resources
     }
 
@@ -135,6 +159,10 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
                 default: break
                 }
             }
+            if element.key == "{DAV:}collection", parent == "{DAV:}resourcetype",
+               elements.dropLast().last?.key == "{DAV:}prop" {
+                properties.isCollection = true
+            }
             if ["{urn:ietf:params:xml:ns:caldav}calendar", "{urn:ietf:params:xml:ns:caldav}vevent-collection"].contains(element.key),
                !strictPropertyEvidence || element.name == "calendar" && parent == "{DAV:}resourcetype"
                    && elements.dropLast().last?.key == "{DAV:}prop",
@@ -168,8 +196,10 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
                 resource?.href = text
             } else if parent == "{DAV:}current-user-principal" {
                 properties.currentUserPrincipal = text
+                properties.currentUserPrincipalHrefCount += 1
             } else if parent == "{urn:ietf:params:xml:ns:caldav}calendar-home-set" {
                 properties.calendarHomeSet = text
+                properties.calendarHomeHrefCount += 1
             }
         case "{DAV:}status":
             let parts = text.split(whereSeparator: \.isWhitespace)
@@ -217,7 +247,7 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
         default:
             if parent == "{DAV:}prop" {
                 switch element.key {
-                case "{DAV:}getetag": properties.etag = text.replacingOccurrences(of: "\"", with: "")
+                case "{DAV:}getetag": properties.etag = CalendarStrongETag.taskStorageValue(text)
                 case "{urn:ietf:params:xml:ns:caldav}calendar-data": properties.calendarData = text
                 case "{DAV:}displayname": properties.displayName = text
                 case "{http://calendarserver.org/ns/}getctag": properties.ctag = text
@@ -242,13 +272,19 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
             case "{urn:ietf:params:xml:ns:caldav}calendar-data": found.calendarData = properties.calendarData
             case "{DAV:}displayname": found.displayName = properties.displayName
             case "{http://calendarserver.org/ns/}getctag": found.ctag = properties.ctag
-            case "{DAV:}resourcetype": found.isCalendar = properties.isCalendar
+            case "{DAV:}resourcetype":
+                found.isCollection = properties.isCollection
+                found.isCalendar = properties.isCalendar
             case "{urn:ietf:params:xml:ns:caldav}supported-calendar-component-set":
                 found.isVTODOSupported = properties.isVTODOSupported
                 found.veventComponentCount = properties.veventComponentCount
             case "{http://apple.com/ns/ical/}calendar-color": found.calendarColor = properties.calendarColor
-            case "{DAV:}current-user-principal": found.currentUserPrincipal = properties.currentUserPrincipal
-            case "{urn:ietf:params:xml:ns:caldav}calendar-home-set": found.calendarHomeSet = properties.calendarHomeSet
+            case "{DAV:}current-user-principal":
+                found.currentUserPrincipal = properties.currentUserPrincipal
+                found.currentUserPrincipalHrefCount = properties.currentUserPrincipalHrefCount
+            case "{urn:ietf:params:xml:ns:caldav}calendar-home-set":
+                found.calendarHomeSet = properties.calendarHomeSet
+                found.calendarHomeHrefCount = properties.calendarHomeHrefCount
             case "{DAV:}sync-token": found.syncToken = properties.syncToken
             case "{http://nextcloud.com/ns}deleted-at": found.deletedAt = properties.deletedAt
             case "{https://nowthis.app/ns/caldav}creation-id": found.creationID = properties.creationID
@@ -268,7 +304,7 @@ final class DAVXMLParser: NSObject, XMLParserDelegate {
         self.parser(parser, foundCharacters: text)
     }
 
-    /// Only a DAV error precondition qualifies a 403 as an expired token.
+    /// A sync token is invalid only when the server identifies that DAV precondition.
     static func isInvalidSyncTokenError(_ data: Data) -> Bool {
         let delegate = SyncTokenErrorParser()
         let parser = XMLParser(data: data)

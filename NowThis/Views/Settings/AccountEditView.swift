@@ -20,6 +20,8 @@ struct AccountEditView: View {
     @State private var isTesting = false
     @State private var saveError: String?
     @State private var testResult: TestResult?
+    @State private var calDAVDiscovery: CalDAVDiscoveryResult?
+    @State private var verifiedCalDAVPasswordBytes: Data?
     @State private var showDeleteConfirmation = false
     @State private var hasChanges = false
     @State private var formAccountScope: AccountCredentialScope?
@@ -43,7 +45,8 @@ struct AccountEditView: View {
 
             ServerSection(
                 serverURL: $serverURL,
-                isVault: account.mode == .vault
+                isVault: account.mode == .vault,
+                isCalDAV: account.mode == .caldav
             )
 
             if account.mode == .nextcloud {
@@ -66,11 +69,30 @@ struct AccountEditView: View {
                     testResult: testResult,
                     testAction: { Task { await testConnection() } }
                 )
+            } else if account.mode == .caldav {
+                CalDAVCredentialsEditSection(
+                    username: account.username,
+                    password: $password,
+                    showPassword: $showPassword,
+                    isTesting: isTesting,
+                    canTest: !isTesting && (!password.isEmpty || formAccountScope != nil),
+                    testResult: testResult,
+                    testAction: { Task { await testCalDAVConnection() } }
+                )
+                if let calDAVDiscovery {
+                    if calDAVDiscovery.calendars.live.isEmpty {
+                        Text("No lists were found. Existing tasks remain on this device until a list is available.")
+                            .font(.footnote)
+                    } else if calDAVDiscovery.calendars.live.allSatisfy(\.isReadOnly) {
+                        Text("All discovered lists are read-only. You can sync them, but cannot edit tasks on this server.")
+                            .font(.footnote)
+                    }
+                }
             }
 
             SaveSection(
                 isSaving: isSaving,
-                hasChanges: hasChanges,
+                hasChanges: hasChanges && (account.mode != .caldav || password.isEmpty || hasVerifiedCalDAVReplacement),
                 saveError: saveError,
                 saveAction: { Task { await save() } }
             )
@@ -84,12 +106,17 @@ struct AccountEditView: View {
         }
         .navigationTitle("Edit Account")
         .navigationBarTitleDisplayMode(.inline)
-        .disabled(isSaving || loginSaveTask != nil)
+        .disabled(isSaving || isTesting || loginSaveTask != nil)
         .onAppear { populateFields() }
         .onChange(of: displayName) { _, _ in checkChanges() }
         .onChange(of: serverURL) { _, _ in checkChanges() }
         .onChange(of: username) { _, _ in checkChanges() }
-        .onChange(of: password) { _, _ in checkChanges() }
+        .onChange(of: password) { _, _ in
+            calDAVDiscovery = nil
+            testResult = nil
+            verifiedCalDAVPasswordBytes = nil
+            checkChanges()
+        }
         .onChange(of: loginCoordinator.state) { _, newState in
             handleReauthState(newState)
         }
@@ -115,8 +142,8 @@ struct AccountEditView: View {
 
     private func checkChanges() {
         hasChanges = displayName != account.displayName
-            || serverURL != account.serverBaseURL
-            || username != account.username
+            || (account.mode != .caldav && serverURL != account.serverBaseURL)
+            || (account.mode != .caldav && username != account.username)
             || !password.isEmpty
     }
 
@@ -129,6 +156,51 @@ struct AccountEditView: View {
         testResult = nil
         testResult = await Self.performConnectionTest(account: formAccountScope,
             serverURL: serverURL, username: username, password: password, in: modelContext)
+    }
+
+    private func testCalDAVConnection() async {
+        guard let formAccountScope else { return }
+        isTesting = true
+        defer { isTesting = false }
+        testResult = nil
+        calDAVDiscovery = nil
+        verifiedCalDAVPasswordBytes = nil
+        do {
+            let testedPassword = password
+            let manager = AccountManager(modelContext: modelContext)
+            let credentials: (username: String, password: String)?
+            if testedPassword.isEmpty {
+                credentials = try await manager.getCredentials(for: formAccountScope.id, expected: formAccountScope)
+            } else {
+                credentials = (formAccountScope.username, testedPassword)
+            }
+            guard let credentials else {
+                testResult = .failure(String(localized: "No stored credentials found. Enter a new password."))
+                return
+            }
+            let address = try CalDAVServerAddress.parse(formAccountScope.serverBaseURL)
+            let client = CalDAVClient(retryPolicy: .connectionSetup)
+            let verifiedDiscovery = try await CalDAVDiscovery(client: client).discover(
+                address: address,
+                credentials: CalDAVClient.Credentials(username: credentials.username, password: credentials.password)
+            )
+            guard let storedIdentity = formAccountScope.calDAVIdentityURL,
+                  storedIdentity.utf8.elementsEqual(verifiedDiscovery.identityURL.absoluteString.utf8),
+                  (formAccountScope.calDAVIsDirectCollection ?? false) == verifiedDiscovery.isDirectCollection else {
+                throw CalDAVAccountVerificationError.identityMismatch
+            }
+            guard AccountSetupHelper.sameCalDAVPasswordBytes(password, verifiedBytes: Data(testedPassword.utf8)) else { return }
+            calDAVDiscovery = verifiedDiscovery
+            verifiedCalDAVPasswordBytes = Data(testedPassword.utf8)
+            testResult = .success
+        } catch {
+            testResult = .failure(SyncFailure.connectionGuidance(for: error) ?? error.localizedDescription)
+        }
+    }
+
+    private var hasVerifiedCalDAVReplacement: Bool {
+        guard let verifiedCalDAVPasswordBytes else { return false }
+        return AccountSetupHelper.sameCalDAVPasswordBytes(password, verifiedBytes: verifiedCalDAVPasswordBytes)
     }
 
     @MainActor
@@ -180,19 +252,33 @@ struct AccountEditView: View {
     }
 
     private func save() async {
+        guard account.mode != .caldav || password.isEmpty || hasVerifiedCalDAVReplacement else { return }
         isSaving = true
         saveError = nil
 
         let manager = AccountManager(modelContext: modelContext)
 
         do {
-            try await manager.updateNextcloudAccount(
+            if account.mode == .caldav {
+                try await manager.updateCalDAVAccount(
+                    accountID: account.id,
+                    displayName: displayName.isEmpty ? nil : displayName,
+                    password: password.isEmpty ? nil : password,
+                    verifiedDiscovery: password.isEmpty ? nil : calDAVDiscovery,
+                    expected: formAccountScope ?? AccountCredentialScope(account)
+                )
+                password = ""
+                verifiedCalDAVPasswordBytes = nil
+                calDAVDiscovery = nil
+            } else {
+                try await manager.updateNextcloudAccount(
                 accountID: account.id,
                 displayName: displayName.isEmpty ? nil : displayName,
                 serverURL: serverURL.isEmpty ? nil : serverURL,
                 username: username.isEmpty ? nil : username,
                 password: password.isEmpty ? nil : password
-            )
+                )
+            }
             dismiss()
         } catch {
             saveError = error.localizedDescription
@@ -207,7 +293,7 @@ struct AccountEditView: View {
         saveError = nil
         defer { isSaving = false }
         let accountID = account.id
-        let manager = AccountManager(modelContext: modelContext)
+        let manager = PerformanceLaunchFixture.accountRemovalManager(in: modelContext)
         saveError = await Self.performAccountRemoval(
             accountID: accountID, remove: manager.removeAccount,
             dismiss: { dismiss() })
@@ -350,6 +436,7 @@ private struct ReauthenticateSection: View {
 private struct ServerSection: View {
     @Binding var serverURL: String
     let isVault: Bool
+    var isCalDAV = false
 
     var body: some View {
         Section {
@@ -360,6 +447,15 @@ private struct ServerSection: View {
                 } icon: {
                     Image(systemName: "lock.shield.fill")
                         .foregroundStyle(.purple)
+                }
+            } else if isCalDAV {
+                Label {
+                    Text(verbatim: serverURL)
+                        .textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "globe")
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 HStack {
@@ -381,6 +477,58 @@ private struct ServerSection: View {
             }
         } header: {
             Text("Server")
+        }
+    }
+}
+
+private struct CalDAVCredentialsEditSection: View {
+    let username: String
+    @Binding var password: String
+    @Binding var showPassword: Bool
+    let isTesting: Bool
+    let canTest: Bool
+    let testResult: AccountEditView.TestResult?
+    let testAction: () -> Void
+
+    var body: some View {
+        Section {
+            LabeledContent("Username", value: username)
+            HStack {
+                if showPassword {
+                    TextField("New password or app password", text: $password)
+                        .textContentType(.newPassword)
+                        .textInputAutocapitalization(.never)
+                } else {
+                    SecureField("New password or app password", text: $password)
+                        .textContentType(.newPassword)
+                }
+                Button {
+                    showPassword.toggle()
+                } label: {
+                    Image(systemName: showPassword ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showPassword ? "Hide password" : "Show password")
+            }
+            Text("Leave blank to keep the saved password. A replacement is saved only after the server confirms it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button(action: testAction) {
+                if isTesting { ProgressView("Testing connection…") }
+                else { Label("Test Connection", systemImage: "checkmark.icloud") }
+            }
+            .disabled(!canTest)
+            .accessibilityIdentifier("caldav.editTestConnection")
+            if case .success = testResult {
+                Label("Connection verified", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if case .failure(let message) = testResult {
+                Label(message, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text("CalDAV Credentials")
         }
     }
 }

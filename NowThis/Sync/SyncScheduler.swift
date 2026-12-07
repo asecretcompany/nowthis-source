@@ -11,17 +11,16 @@ import os
 /// that lands mid-sync invalidates it, and the next `account.displayName` read
 /// traps in SwiftData. Values can't be invalidated.
 struct SyncAccount: Equatable, Sendable {
-    let id: String
+    let credentials: AccountCredentialScope
     let displayName: String
-    let serverBaseURL: String
-    let username: String
+    var id: String { credentials.id }
+    var serverBaseURL: String { credentials.serverBaseURL }
+    var username: String { credentials.username }
 
     /// Reads every field up front, on the caller's actor, before any `await`.
     init(account: ServerAccount) {
-        self.id = account.id
+        self.credentials = AccountCredentialScope(account)
         self.displayName = account.displayName
-        self.serverBaseURL = account.serverBaseURL
-        self.username = account.username
     }
 }
 
@@ -44,6 +43,17 @@ final class SyncScheduler: ObservableObject {
     @Published var isSyncing = false
     @Published var lastSyncDate: Date?
     @Published var lastError: String?
+    @Published var isSyncLogEnabled = false {
+        didSet {
+            if !isSyncLogEnabled {
+                activeSyncLog?.discard()
+                activeSyncLog = nil
+                lastSyncLog = nil
+            }
+        }
+    }
+    @Published private(set) var lastSyncLog: String?
+    private var activeSyncLog: SyncLog?
 
     /// The most recent sync failure, classified into a user-facing category
     /// with actionable guidance. Drives the in-app `SyncFailureBanner` and the
@@ -83,6 +93,7 @@ final class SyncScheduler: ObservableObject {
     private var debounceTask: Task<Void, Never>?
     private var foregroundSyncTask: Task<Void, Never>?
     private var runnerTask: Task<Void, Never>?
+    private var runnerIsUserInitiated = false
     private var needsChangeFollowup = false
     private var pendingAccountSync = false
     private var isForeground = true
@@ -232,18 +243,45 @@ final class SyncScheduler: ObservableObject {
         }
     }
 
-    /// Triggers a sync for all Nextcloud accounts.
+    /// Triggers a sync for all CalDAV-backed accounts.
     ///
     /// - Parameter modelContext: The SwiftData model context.
-    func syncNow(modelContext: ModelContext) async {
-        if let runnerTask { await runnerTask.value; return }
+    func syncNow(modelContext: ModelContext, userInitiated: Bool = false) async {
+        if let runnerTask {
+            let needsManualPass = userInitiated && !runnerIsUserInitiated
+            await runnerTask.value
+            if needsManualPass, isForeground, !Task.isCancelled {
+                await syncNow(modelContext: modelContext, userInitiated: true)
+            }
+            return
+        }
         // Reserve ownership synchronously before any actor hop.
         isSyncing = true
+        runnerIsUserInitiated = userInitiated
+        let log = userInitiated && isSyncLogEnabled ? SyncLog() : nil
+        if let log {
+            activeSyncLog = log
+            lastSyncLog = nil
+        }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            repeat {
-                await self.performSyncRun(modelContext: modelContext)
-            } while self.pendingAccountSync && !Task.isCancelled
+            await SyncLog.$current.withValue(log) {
+                log?.record(.started)
+                let result = await SyncResourceState.ReadBackoff.$isUserRequested.withValue(userInitiated) {
+                    await self.performSyncRun(modelContext: modelContext)
+                }
+                log?.record(.finished(result))
+            }
+            if let log, self.activeSyncLog === log {
+                self.lastSyncLog = log.report()
+                log.discard()
+                self.activeSyncLog = nil
+            }
+            while self.pendingAccountSync && !Task.isCancelled {
+                await SyncLog.$current.withValue(nil) {
+                    _ = await self.performSyncRun(modelContext: modelContext)
+                }
+            }
             let debounceChanges = self.needsChangeFollowup && !Task.isCancelled && self.isForeground
             self.needsChangeFollowup = false
             self.runnerTask = nil
@@ -264,7 +302,7 @@ final class SyncScheduler: ObservableObject {
         } onCancel: { task.cancel() }
     }
 
-    private func performSyncRun(modelContext: ModelContext) async {
+    private func performSyncRun(modelContext: ModelContext) async -> SyncLog.Result {
         let servicingAccountSync = pendingAccountSync
         pendingAccountSync = false
         defer {
@@ -284,6 +322,7 @@ final class SyncScheduler: ObservableObject {
 
         lastError = nil
         lastSyncFailure = nil
+        var result = SyncLog.Result.completed
 
         do {
             // Materialize the accounts before the first suspension point. The loop
@@ -292,27 +331,27 @@ final class SyncScheduler: ObservableObject {
             // delete landing mid-sync would invalidate a `ServerAccount` this loop
             // still holds, and the next property read would trap in SwiftData.
             let accounts = try modelContext.fetch(FetchDescriptor<ServerAccount>())
-            let nextcloudAccounts = accounts
-                .filter { $0.mode == .nextcloud }
+            let syncAccounts = accounts
+                .filter { $0.mode.usesCalDAVSync }
                 .map(SyncAccount.init(account:))
 
             var inboundChanged = false
             var trashedFound: [TrashedList] = []
             var incompleteRun = false
 
-            for account in nextcloudAccounts {
+            for (index, account) in syncAccounts.enumerated() {
                 try Task.checkCancellation()
+                SyncLog.current?.record(.account(index + 1))
 
-                let expected = AccountCredentialScope(id: account.id, serverBaseURL: account.serverBaseURL,
-                                                      username: account.username)
                 let admitted: CommittedAccountCredentials
                 switch try await AccountManager.admitCredentials(
-                    accountID: account.id, expected: expected, container: modelContext.container,
+                    accountID: account.id, expected: account.credentials, container: modelContext.container,
                     keychainManager: keychainManager
                 ) {
                 case .available(let credentials):
                     admitted = credentials
                 case .missing:
+                    SyncLog.current?.record(.failure(.authentication, reason: nil))
                     recordAuthFailure(
                         message: String(localized: "Can't sign in to \(account.displayName) — sign in again in Settings."))
                     continue
@@ -340,6 +379,7 @@ final class SyncScheduler: ObservableObject {
                     if await syncEngine.lastMovePermissionDenied {
                         // A move was undone locally; the lists have to show it.
                         inboundChanged = true
+                        SyncLog.current?.record(.failure(.accessDenied, reason: nil))
                         lastSyncFailure = SyncFailure(
                             category: .accessDenied,
                             message: SyncFailure.accessDeniedMessage
@@ -369,7 +409,11 @@ final class SyncScheduler: ObservableObject {
                 }
             }
 
-            if !incompleteRun, lastSyncFailure == nil { lastSyncDate = Date() }
+            if !incompleteRun, lastSyncFailure == nil {
+                lastSyncDate = Date()
+            } else {
+                result = .partial
+            }
 
             // De-duplicated by href: two accounts could in principle report the same collection
             // path, and the user should not be shown the same row twice.
@@ -385,9 +429,12 @@ final class SyncScheduler: ObservableObject {
             onWidgetReload()
 
         } catch is CancellationError {
+            result = .cancelled
             logger.info("Sync cancelled")
         } catch {
+            result = .partial
             if let failure = SyncFailure.from(error) {
+                SyncLog.current?.record(.failure(failure.category, reason: failure.diagnosticReason))
                 lastSyncFailure = failure
                 lastError = failure.message
             }
@@ -396,7 +443,7 @@ final class SyncScheduler: ObservableObject {
         // Committed changes carry durable tickets. A canceled foreground run may no
         // longer own an assertion; the next local recovery pass services those tickets.
         progressState.clear()
-        if !Task.isCancelled { await onNotificationFlush(modelContext) }
+        if result != .cancelled, !Task.isCancelled { await onNotificationFlush(modelContext) }
 
         let unconsumed = await syncEngine.consumePendingInboundRefresh()
         if pendingChange != nil { flushCommittedChanges() }
@@ -404,6 +451,7 @@ final class SyncScheduler: ObservableObject {
             dataRefreshToken = UUID()
             unscopedRefreshRevision &+= 1
         }
+        return Task.isCancelled ? .cancelled : result
     }
 
     /// Records an authentication failure for an account so it surfaces in the

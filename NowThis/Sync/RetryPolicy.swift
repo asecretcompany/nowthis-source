@@ -149,7 +149,7 @@ func withRetry<T>(
             let serverDeferral: RetryDeferredError?
             if let serverWait, serverWait.interval > 0, !policy.connectionFailuresOnly {
                 let deferral = RetryDeferredError(deadline: serverWait.deadline ?? now().addingTimeInterval(serverWait.interval),
-                    httpStatusCode: serverWait.statusCode)
+                    httpStatusCode: serverWait.statusCode, receivedResponse: (error as? HTTPRetryError)?.statusCode == 413)
                 // The transport already recorded waits it received in HTTP headers.
                 if serverWait.deadline == nil { ServerRetryAdmission.current?.retain(deferral) }
                 serverDeferral = deferral
@@ -183,6 +183,7 @@ func withRetry<T>(
             if let deadline, retryDeadline >= deadline {
                 throw serverDeferral ?? RetryDeferredError(deadline: retryDeadline)
             }
+            SyncLog.current?.record(.retry(attempt: attempt + 1, wait: wait))
             try await DeadlineRequestExecutor.perform(deadline: runBudget?.remoteCutoff) {
                 try await sleep(wait)
             }
@@ -195,10 +196,12 @@ func withRetry<T>(
 struct RetryDeferredError: Error, Sendable {
     let deadline: Date
     let httpStatusCode: Int?
+    let receivedResponse: Bool
 
-    init(deadline: Date, httpStatusCode: Int? = nil) {
+    init(deadline: Date, httpStatusCode: Int? = nil, receivedResponse: Bool = false) {
         self.deadline = deadline
         self.httpStatusCode = httpStatusCode
+        self.receivedResponse = receivedResponse
     }
 }
 
@@ -219,7 +222,7 @@ struct ServerRetryAdmission: Sendable {
     }
 }
 
-/// Retains Retry-After on transient HTTP failures such as a 503. Without a
+/// Retains Retry-After on HTTP failures such as 413 and 503. Without a
 /// header, existing callers continue to receive CalDAVError.serverError.
 struct HTTPRetryError: Error, Sendable {
     let statusCode: Int

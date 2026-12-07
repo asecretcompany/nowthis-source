@@ -123,6 +123,8 @@ enum ViewPersistence {
         switch error as? TaskWriteEligibility.Refusal {
         case .readOnly:
             message = creating ? TaskWriteEligibility.readOnlyCreationMessage : TaskWriteEligibility.readOnlyEditMessage
+        case .seriesReadOnly:
+            message = TaskWriteEligibility.seriesReadOnlyMessage
         case .targetChanged:
             message = IntentError.taskChanged.localizedStringResource
         default:

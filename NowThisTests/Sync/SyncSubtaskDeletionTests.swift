@@ -240,6 +240,170 @@ struct SyncSubtaskDeletionTests {
         #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 0)
     }
 
+    @Test("A conditional DELETE conflict resolves a changed or missing remote task", arguments: [false, true])
+    @MainActor
+    func changedRemoteTaskSurvivesDeletionConflict(missing: Bool) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = "delete-conflict-" + UUID().uuidString.lowercased() + ".invalid"
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let baseURL = "https://" + host
+        let credentials = CalDAVClient.Credentials(username: "fixture", password: "fixture")
+        func sync(_ responses: [ScriptedDAVProtocol.Response]) async -> SyncOutcome {
+            let config = ScriptedDAVProtocol.install(host: host, responses: responses)
+            let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+                retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+            return await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: baseURL,
+                credentials: credentials, modelContainer: container, reconcileNotifications: false)
+        }
+        let discovery = DAVSyncScenario.discovery(paths: ["/one/"])
+        let initial = await sync(discovery + [.init(body: DAVSyncScenario.manifest(count: 1)),
+                                               .init(body: DAVSyncScenario.tasks(count: 1))])
+        #expect(initial.importedCount == 1)
+        let edit = ModelContext(container)
+        let task = try #require(try edit.fetch(FetchDescriptor<TaskItem>()).first)
+        TaskListHelpers.markDeleted(task)
+        try edit.save()
+        let remote = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:fixture-0\r\nSUMMARY:Updated on server\r\nDESCRIPTION:Remote details\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        let read: ScriptedDAVProtocol.Response = missing
+            ? .init(status: 404, body: "")
+            : .init(status: 200, body: remote, headers: ["ETag": "\"e-new\""])
+        let missingMember = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let confirmation: [ScriptedDAVProtocol.Response] = missing
+            ? [.init(status: 207, body: DAVSyncScenario.multistatus(missingMember))] : []
+        let recovery = await sync(discovery + [.init(status: 412, body: ""), read] + confirmation)
+        #expect(recovery.status == .completed)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        let deletion = try #require(requests.first { $0.method == "DELETE" })
+        #expect(deletion.path == "/one/0.ics")
+        #expect(deletion.ifMatch == "\"e0\"")
+        #expect(requests.contains { $0.method == "GET" && $0.path == "/one/0.ics" })
+        let confirmations = requests.filter { $0.method == "REPORT" }
+        #expect(confirmations.count == (missing ? 1 : 0))
+        if missing { #expect(confirmations.first?.path == "/one") }
+        let recovered = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        if missing {
+            #expect(recovered.isEmpty)
+        } else {
+            let restored = try #require(recovered.first)
+            #expect(!restored.isDeletedLocally)
+            #expect(restored.title == "Updated on server")
+            #expect(restored.descriptionText == "Remote details")
+            #expect(restored.etag == "e-new")
+        }
+
+        let next = await sync(discovery)
+        #expect(next.status == .completed)
+        #expect(!ScriptedDAVProtocol.requests(host: host).contains { $0.method == "DELETE" })
+        let retained = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        if missing {
+            #expect(retained.isEmpty)
+        } else {
+            let restored = try #require(retained.first)
+            #expect(!restored.isDeletedLocally && restored.title == "Updated on server")
+        }
+    }
+
+    enum DeletionConfirmation: Sendable {
+        case forbidden, incomplete, memberStillPresent
+    }
+
+    @Test("A missing conflict GET retains the tombstone when the collection cannot confirm absence",
+          arguments: [DeletionConfirmation.forbidden, .incomplete, .memberStillPresent])
+    @MainActor
+    func missingDeletionConflictNeedsCollectionConfirmation(_ result: DeletionConfirmation) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = "delete-missing-" + UUID().uuidString.lowercased() + ".invalid"
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let credentials = CalDAVClient.Credentials(username: "fixture", password: "fixture")
+        func sync(_ responses: [ScriptedDAVProtocol.Response]) async -> SyncOutcome {
+            let config = ScriptedDAVProtocol.install(host: host, responses: responses)
+            let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+                retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+            return await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: "https://" + host,
+                credentials: credentials, modelContainer: container, reconcileNotifications: false)
+        }
+        let discovery = DAVSyncScenario.discovery(paths: ["/one/"])
+        _ = await sync(discovery + [.init(body: DAVSyncScenario.manifest(count: 1)),
+                                     .init(body: DAVSyncScenario.tasks(count: 1))])
+        let edit = ModelContext(container)
+        let task = try #require(try edit.fetch(FetchDescriptor<TaskItem>()).first)
+        let taskID = task.id
+        TaskListHelpers.markDeleted(task)
+        try edit.save()
+        let confirmation: ScriptedDAVProtocol.Response = switch result {
+        case .forbidden: .init(status: 403, body: "")
+        case .incomplete: .init(status: 207, body: DAVSyncScenario.multistatus(""))
+        case .memberStillPresent: .init(status: 207, body: DAVSyncScenario.manifest(count: 1))
+        }
+        let outcome = await sync(discovery + [.init(status: 412, body: ""),
+                                               .init(status: 404, body: ""), confirmation])
+        #expect(outcome.status != .completed)
+        let failure = try #require(outcome.failures.first)
+        switch result {
+        case .forbidden:
+            #expect(failure.category == .accessDenied && failure.httpStatusCode == 403)
+        case .incomplete:
+            #expect(failure.diagnosticReason?.code == "invalid-dav-response")
+        case .memberStillPresent:
+            #expect(failure.diagnosticReason?.code == "delete-recovery-absence-unconfirmed")
+        }
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        let mutations = requests.filter { ["DELETE", "GET", "REPORT"].contains($0.method) }
+        #expect(mutations.map(\.method) == ["DELETE", "GET", "REPORT"])
+        #expect(mutations.map(\.path) == ["/one/0.ics", "/one/0.ics", "/one"])
+        let retained = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first { $0.id == taskID })
+        #expect(retained.isDeletedLocally && retained.etag == "e0")
+    }
+
+    enum HeldDeletionConflict: Sendable {
+        case deletedParent, syntheticCleanup
+    }
+
+    @Test("A conflict cannot restore a child under a deleted parent or a synthetic cleanup row",
+          arguments: [HeldDeletionConflict.deletedParent, .syntheticCleanup])
+    @MainActor
+    func conflictKeepsIneligibleDeletionPending(_ scenario: HeldDeletionConflict) throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let list = makeList(in: context)
+        let parent = scenario == .deletedParent ? try task("parent", in: list, context: context) : nil
+        let item = try task("child", under: parent, in: list, context: context)
+        let id = item.id
+        if let parent {
+            TaskListHelpers.markDeleted(parent)
+        } else {
+            // Move and late-upload cleanup rows are tombstones without a user edit.
+            item.isDeletedLocally = true
+            item.isDirty = false
+        }
+        try context.save()
+        let snapshot = try #require(try SyncPushAcknowledgement.deletionSnapshot(taskID: id, container: container))
+        #expect(snapshot.isUserDeletion == (scenario == .deletedParent))
+        let relationship = parent == nil ? "" : "RELATED-TO:parent\n"
+        let remote = try SyncBodyValidation.parse(.init(href: "/calendars/tasks/child.ics", etag: "new-etag",
+            icsData: "BEGIN:VTODO\nUID:child\nSUMMARY:Remote revision\n" + relationship + "END:VTODO"), using: .init())
+        do {
+            _ = try SyncPushAcknowledgement.resolveDeletionConflict(snapshot, resource: remote,
+                syncWindowMonths: 0, container: container)
+            Issue.record("Expected the unsafe deletion to remain pending")
+        } catch {
+            if scenario == .deletedParent {
+                #expect(SyncFailure.from(error)?.diagnosticReason?.code == "delete-recovery-parent-deletion-pending")
+            } else {
+                #expect(error is SyncResourceState.Hold)
+            }
+        }
+        let rows = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        let retained = try #require(rows.first { $0.id == id })
+        #expect(retained.isDeletedLocally && retained.title == "child" && retained.etag == "child-etag")
+        #expect(retained.isDirty == (scenario == .deletedParent))
+        if scenario == .deletedParent {
+            #expect(rows.count == 2 && rows.first { $0.uid == "parent" }?.isDeletedLocally == true)
+        } else {
+            #expect(rows.count == 1)
+        }
+    }
+
     enum DeleteReplay: Sendable {
         case retry, redirect
     }

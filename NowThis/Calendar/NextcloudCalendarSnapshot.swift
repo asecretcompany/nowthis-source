@@ -120,7 +120,7 @@ actor CalendarSnapshotReader {
         context.autosaveEnabled = false
         guard let account = try context.fetch(FetchDescriptor<ServerAccount>(
             predicate: #Predicate { $0.id == accountID })).first,
-              account.mode != .vault else { return nil }
+              account.mode.supportsNextcloudServices else { return nil }
         let target = AccountCredentialScope(account)
         let tasks: [TaskItem]
         if let taskID {

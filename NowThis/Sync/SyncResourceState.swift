@@ -21,6 +21,78 @@ struct SyncResourceState: Codable, Sendable, Equatable {
     /// Only an empty-ETag acknowledgement needs this recovery constraint.
     var expectedBodyDigest: String? = nil
     var uid: String? = nil
+    struct ReadBackoff: Codable, Sendable, Equatable {
+        static let maximumAttempts = 3
+        @TaskLocal static var isUserRequested = false
+
+        let attempts: Int
+        let lastAttempt: Date
+        var httpStatus: Int? = nil
+        var localSizeLimit: Bool? = nil
+        var isFallbackGET: Bool? = nil
+        var retryDeadline: Date? = nil
+
+        static func nextAttempt(after count: Int) -> Int {
+            min(count, maximumAttempts - 1) + 1
+        }
+
+        func isWaiting(at date: Date) -> Bool {
+            if let retryDeadline, date < retryDeadline { return true }
+            guard !Self.isUserRequested else { return false }
+            guard attempts < Self.maximumAttempts else { return true }
+            let interval: TimeInterval = attempts <= 1 ? 600 : 3_600
+            return date.timeIntervalSince(lastAttempt) < interval
+        }
+    }
+    var readBackoff: ReadBackoff? = nil
+
+    static func recordSizeLimit(_ resource: CalDAVClient.RemoteResource, in scope: TaskPhotoOwnership.Scope,
+                                now: Date, container: ModelContainer, localLimit: Bool = false, retryDeadline: Date? = nil) throws {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        _ = try scope.requireList(in: context)
+        let href = try canonical(resource.href, scope: scope)
+        let previous = try read(scope: scope, href: href, in: context)
+        let attempts = previous?.etag == resource.etag ? previous?.readBackoff?.attempts ?? 0 : 0
+        var state = Self(scope: scope, href: href, etag: resource.etag, shape: .sizeLimited, originalBody: nil)
+        state.readBackoff = .init(attempts: ReadBackoff.nextAttempt(after: attempts), lastAttempt: now, localSizeLimit: localLimit ? true : nil, retryDeadline: retryDeadline)
+        try state.store(in: context)
+        try context.save()
+    }
+
+    static func recordUnavailable(_ resource: CalDAVClient.RemoteResource, status: Int, in scope: TaskPhotoOwnership.Scope,
+                                  now: Date, container: ModelContainer, reportResponseStatus: Int? = 207) throws {
+        let context = ModelContext(container); context.autosaveEnabled = false
+        _ = try scope.requireList(in: context)
+        let href = try canonical(resource.href, scope: scope)
+        let previous = try read(scope: scope, href: href, in: context)
+        let attempts = previous?.shape == .memberUnavailable && previous?.etag == resource.etag ? previous?.readBackoff?.attempts ?? 0 : 0
+        var state = Self(scope: scope, href: href, etag: resource.etag, shape: .memberUnavailable, originalBody: nil)
+        state.readBackoff = .init(attempts: ReadBackoff.nextAttempt(after: attempts), lastAttempt: now,
+            httpStatus: status, isFallbackGET: reportResponseStatus == nil ? true : nil)
+        try state.store(in: context); try context.save()
+    }
+
+    static func readBackoffs(_ members: [CalDAVClient.RemoteResource], in scope: TaskPhotoOwnership.Scope,
+                                      now: Date, container: ModelContainer) throws -> [String: SyncCollectionPuller.MemberRetry] {
+        let context = ModelContext(container); _ = try scope.requireList(in: context)
+        var byKey: [String: CalDAVClient.RemoteResource] = [:]
+        for member in members { byKey[try key(scope: scope, href: member.href)] = member }
+        let keys = Array(byKey.keys)
+        let rows = try context.fetch(FetchDescriptor<SyncMetadata>(predicate: #Predicate { keys.contains($0.id) }))
+        return Dictionary(rows.compactMap { row in
+            guard let member = byKey[row.id], let state = decode(row),
+                  state.shape == .memberUnavailable || state.shape == .sizeLimited,
+                  state.scope == scope, state.href == member.href,
+                  let backoff = state.readBackoff else { return nil }
+            let status = state.shape == .sizeLimited ? (backoff.localSizeLimit == true ? nil : 413) : backoff.httpStatus
+            guard state.shape == .sizeLimited || status != nil else { return nil }
+            return (member.href, SyncCollectionPuller.MemberRetry(status: status, isWaiting: state.etag == member.etag && backoff.isWaiting(at: now),
+                isExhausted: state.etag == member.etag && backoff.attempts >= ReadBackoff.maximumAttempts,
+                reportResponseStatus: backoff.isFallbackGET == true ? nil : 207))
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
     struct Baseline: Codable, Sendable, Equatable {
         let taskID: String
         let uid: String
@@ -47,7 +119,11 @@ struct SyncResourceState: Codable, Sendable, Equatable {
         }
         return Data(output)
     }
-    enum Shape: String, Codable, Sendable { case singleTask, unsupported, nonTask }
+    enum Shape: String, Codable, Sendable {
+        case singleTask, recurringSeries, unsupported, nonTask, malformed, sizeLimited, memberUnavailable
+
+        var retainsOriginalBody: Bool { self == .unsupported || self == .recurringSeries }
+    }
     enum Hold: Error, LocalizedError {
         case needsRevalidation, unsupported
         var errorDescription: String? {
@@ -80,7 +156,7 @@ struct SyncResourceState: Codable, Sendable, Equatable {
         guard row.collectionPath.isEmpty, let json = row.syncToken,
               let data = json.data(using: .utf8), let state = try? JSONDecoder().decode(Self.self, from: data),
               state.version == 1, (try? canonical(state.href, scope: state.scope)) == state.href,
-              state.shape == .unsupported || state.originalBody == nil else { return nil }
+              state.shape.retainsOriginalBody || state.originalBody == nil else { return nil }
         return state
     }
     static func read(scope: TaskPhotoOwnership.Scope, href: String, in context: ModelContext) throws -> Self? {
@@ -103,6 +179,11 @@ struct SyncResourceState: Codable, Sendable, Equatable {
     static func observe(_ resource: ParsedRemoteTask, scope: TaskPhotoOwnership.Scope, in context: ModelContext) throws {
         guard resource.shape != nil else { return }
         try observe([resource], scope: scope, in: context)
+        if resource.shape == .malformed || resource.shape == .unsupported || resource.shape == .recurringSeries {
+            let hold = SyncImportCheckpoint.holdIdentity(accountID: scope.accountID, listID: scope.listID,
+                baseURL: scope.serverBaseURL, username: scope.username)
+            try SyncImportCheckpoint.updateHolds([resource], id: hold, in: context)
+        }
     }
     /// Work is bounded by the inbound transaction; no body history is retained.
     static func observe(_ resources: [ParsedRemoteTask], scope: TaskPhotoOwnership.Scope, in context: ModelContext) throws {
@@ -122,7 +203,7 @@ struct SyncResourceState: Codable, Sendable, Equatable {
                 $0.scope == scope && $0.href == href ? $0 : nil
             }
             var state = Self(scope: scope, href: href, etag: resource.etag, shape: shape,
-                originalBody: shape == .unsupported ? resource.originalBody : nil, uid: resource.todo?.uid)
+                originalBody: shape.retainsOriginalBody ? resource.originalBody : nil, uid: resource.todo?.uid)
             if shape == .singleTask, let previous, previous.shape == .singleTask, previous.uid == state.uid {
                 state.baselines = tasks.compactMap { task in
                     guard task.isDirty || task.isDeletedLocally,
@@ -151,19 +232,24 @@ struct SyncResourceState: Codable, Sendable, Equatable {
     }
     static func proof(list: TaskList?, href: String, etag: String?, taskID: String, uid: String,
                       allowRetainedRevision: Bool = true, in context: ModelContext) throws -> Self {
-        guard let scope = TaskPhotoOwnership.Scope(list: list), let etag, !etag.isEmpty,
+        guard let scope = TaskPhotoOwnership.Scope(list: list),
               let record = try read(scope: scope, href: href, in: context) else { throw Hold.needsRevalidation }
-        try record.requireSupported()
-        guard record.uid == uid else { throw Hold.unsupported }
-        let known = record.etag == etag || (allowRetainedRevision && record.baselines?.contains(where: {
+        return try record.proof(for: etag, taskID: taskID, uid: uid, allowRetainedRevision: allowRetainedRevision, in: context)
+    }
+    func proof(for etag: String?, taskID: String, uid: String, allowRetainedRevision: Bool = true,
+               in context: ModelContext) throws -> Self {
+        guard let etag, !etag.isEmpty else { throw Self.Hold.needsRevalidation }
+        try requireSupported()
+        guard self.uid == uid else { throw Self.Hold.unsupported }
+        let known = self.etag == etag || (allowRetainedRevision && baselines?.contains(where: {
             $0.taskID == taskID && $0.uid == uid && $0.etag == etag
         }) == true)
         if !known {
             guard allowRetainedRevision,
-                  let captured = try capture(taskID: taskID, scope: scope, href: href, kind: .currentResource, in: context),
+                  let captured = try Self.capture(taskID: taskID, scope: scope, href: href, kind: .currentResource, in: context),
                   captured.etag == etag, captured.uid == uid, captured.shape == .singleTask else { throw Hold.needsRevalidation }
         }
-        return Self(scope: scope, href: record.href, etag: etag, shape: .singleTask, originalBody: nil, uid: uid)
+        return Self(scope: scope, href: href, etag: etag, shape: .singleTask, originalBody: nil, uid: uid)
     }
     static func capture(taskID: String, scope: TaskPhotoOwnership.Scope, href: String,
                         kind: CaptureKind = .moveSource, in context: ModelContext) throws -> Self? {

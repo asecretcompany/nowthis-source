@@ -252,4 +252,72 @@ struct AppleCalendarProbePanel: View {
         .background(Color(uiColor: .secondarySystemBackground))
     }
 }
+
+/// Only a fixture calendar created in this simulator under this exact run token can be removed.
+@MainActor
+struct CalendarAgendaFixtureControl: View {
+    @ObservedObject var permissions: CalendarPermissionManager
+    @State private var message: String?
+    private let key = "agenda.fixture.localCalendar"
+    private var run: String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let flag = args.firstIndex(of: "-performance-agenda-fixture"), args.indices.contains(flag + 1),
+              let id = UUID(uuidString: args[flag + 1]) else { return nil }
+        return id.uuidString
+    }
+
+    var body: some View {
+        if let run {
+            Button {
+                do {
+                    try create(run: run)
+                    permissions.refreshStatus()
+                } catch { message = error.localizedDescription }
+            } label: { Text(verbatim: "Seed agenda fixture") }
+            .buttonStyle(.borderless)
+            Button {
+                do {
+                    try remove(run: run)
+                    permissions.refreshStatus()
+                } catch { message = error.localizedDescription }
+            } label: { Text(verbatim: "Remove agenda fixture") }
+            .buttonStyle(.borderless)
+            if let message { Text(verbatim: message) }
+        }
+    }
+
+    private func create(run: String) throws {
+        let store = permissions.eventStore
+        guard permissions.hasAccess, let source = store.sources.first(where: { $0.sourceType == .local }) else {
+            throw CalendarSyncError.noCalendarSource
+        }
+        try remove(run: run)
+        let calendar = EKCalendar(for: .event, eventStore: store)
+        calendar.source = source
+        calendar.title = "Agenda test calendar " + run.prefix(8)
+        try store.saveCalendar(calendar, commit: true)
+        UserDefaults.standard.set(calendar.calendarIdentifier, forKey: key + run)
+        let start = Calendar.current.startOfDay(for: .now)
+        for (title, hour, allDay) in [("Design review", 9, false), ("Team workshop", 0, true)] {
+            let event = EKEvent(eventStore: store)
+            event.calendar = calendar
+            event.title = title
+            event.startDate = Calendar.current.date(byAdding: .hour, value: hour, to: start)!
+            event.endDate = Calendar.current.date(byAdding: allDay ? .day : .hour, value: 1, to: event.startDate)!
+            event.isAllDay = allDay
+            try store.save(event, span: .thisEvent, commit: true)
+        }
+    }
+
+    private func remove(run: String) throws {
+        guard let id = UserDefaults.standard.string(forKey: key + run) else { return }
+        if let calendar = permissions.eventStore.calendar(withIdentifier: id) {
+            guard calendar.source?.sourceType == .local, calendar.title == "Agenda test calendar " + run.prefix(8) else {
+                throw CalendarSyncError.ownershipUncertain
+            }
+            try permissions.eventStore.removeCalendar(calendar, commit: true)
+        }
+        UserDefaults.standard.removeObject(forKey: key + run)
+    }
+}
 #endif

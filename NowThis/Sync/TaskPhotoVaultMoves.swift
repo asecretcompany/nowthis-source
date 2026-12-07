@@ -104,7 +104,7 @@ actor TaskPhotoVaultMoves {
               let accountID = photo.previousOriginalAccountID,
               let listID = photo.previousOriginalListID,
               let source = try context.fetch(FetchDescriptor<TaskList>(predicate: #Predicate { $0.id == listID })).first,
-              let account = source.account, account.id == accountID, account.mode != .vault else { return nil }
+              let account = source.account, account.id == accountID, account.mode.supportsNextcloudServices else { return nil }
         return Photo(localID: photo.id, taskID: task.id, vaultListID: vault.id, vaultAccountID: vaultAccount.id,
             sourceFileID: fileID, sourceFolderID: photo.previousOriginalFolderID,
             sourceAccountID: accountID, sourceListID: listID, sourceCalendarHref: source.serverURL,
@@ -154,7 +154,7 @@ actor TaskPhotoVaultMoves {
               stored.originalStatus != status else { return nil }
         // Source identity and pending operations belong to the later DELETE acknowledgement.
         stored.originalStatus = status
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return photo.taskID
     }
 }

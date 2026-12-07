@@ -178,7 +178,7 @@ final class BackgroundSyncManager: @unchecked Sendable {
                 let snapshots = try budget.withCriticalSection {
                     let context = ModelContext(modelContainer)
                     return try context.fetch(FetchDescriptor<ServerAccount>())
-                        .filter { $0.mode == .nextcloud }
+                        .filter { $0.mode.usesCalDAVSync }
                         .map(AccountCredentialScope.init)
                 }
                 let byID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0) })

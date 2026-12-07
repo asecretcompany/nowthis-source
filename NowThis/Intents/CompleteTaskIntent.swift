@@ -165,12 +165,14 @@ enum IntentError: Swift.Error, CustomLocalizedStringResourceConvertible {
     case listNotFound
     case readOnly
     case readOnlyCreation
+    case seriesReadOnly
     case taskChanged
 
     static func writeFailure(_ refusal: TaskWriteEligibility.Refusal, fallback: IntentError,
                              creating: Bool = false) -> IntentError {
         switch refusal {
         case .readOnly: return creating ? .readOnlyCreation : .readOnly
+        case .seriesReadOnly: return .seriesReadOnly
         case .taskUnavailable, .listUnavailable: return fallback
         case .targetChanged: return .taskChanged
         }
@@ -186,6 +188,8 @@ enum IntentError: Swift.Error, CustomLocalizedStringResourceConvertible {
             return TaskWriteEligibility.readOnlyEditMessage
         case .readOnlyCreation:
             return TaskWriteEligibility.readOnlyCreationMessage
+        case .seriesReadOnly:
+            return TaskWriteEligibility.seriesReadOnlyMessage
         case .taskChanged:
             return LocalizedStringResource(
                 "intent.task.changed", defaultValue: "This task changed. Review it and try again.",

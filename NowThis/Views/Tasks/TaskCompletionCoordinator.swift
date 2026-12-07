@@ -46,7 +46,7 @@ final class TaskCompletionCoordinator: ObservableObject {
     /// - Parameter task: The task to toggle.
     /// - Parameter onStatusChanged: Publishes the committed task change exactly once.
     /// - Parameter requestReconcile: Reminder recovery, independently retryable after commit.
-    func toggle(_ task: TaskItem, save: @escaping () throws -> Void = {},
+    func toggle(_ task: TaskItem, reduceMotion: Bool = false, save: @escaping () throws -> Void = {},
                 errorState: ErrorState? = nil, requestReconcile: (@MainActor () throws -> Void)? = nil,
                 onStatusChanged: @escaping () -> Void) {
         delayedTask?.cancel()
@@ -75,9 +75,10 @@ final class TaskCompletionCoordinator: ObservableObject {
                 ViewPersistence.recoverRemindersAfterCommit(errorState: errorState, requestReconcile: requestReconcile)
             }
         } else {
-            isAnimating = true
+            isAnimating = !reduceMotion
+            let delay = reduceMotion ? 0 : animationDelay
             delayedTask = Task { @MainActor [weak self, onCompletionDonation] in
-                try? await Task.sleep(for: .seconds(self?.animationDelay ?? 0.8))
+                try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
                 guard let context = task.modelContext else {
                     self?.isAnimating = false

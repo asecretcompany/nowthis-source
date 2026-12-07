@@ -24,6 +24,124 @@ private final class ReceiptRowFixture {
 @Suite("Scoped durable sync checkpoints")
 @MainActor
 struct SyncImportCheckpointTests {
+    @Test("Malformed holds survive history changes and remain account and server scoped")
+    func malformedHoldSurvivesHistoryChange() throws {
+        let container = try DAVSyncScenario.container()
+        let hold = SyncImportCheckpoint.holdIdentity(accountID: "a", listID: "l", baseURL: "https://fixture.invalid", username: "u")
+        let other = SyncImportCheckpoint.holdIdentity(accountID: "b", listID: "l", baseURL: "https://fixture.invalid", username: "u")
+        let differentServer = SyncImportCheckpoint.holdIdentity(accountID: "a", listID: "l", baseURL: "https://other.invalid", username: "u")
+        #expect(hold != other && hold != differentServer)
+        let context = ModelContext(container)
+        try SyncImportCheckpoint.updateHolds([ParsedRemoteTask(href: "/one/item.ics", etag: "e1", todo: nil, shape: .malformed)], id: hold, in: context)
+        try context.save()
+        let newHistory = SyncImportCheckpoint.identity(accountID: "a", listID: "l", baseURL: "https://fixture.invalid", username: "u", months: 3)
+        try SyncImportCheckpoint.pruneOtherScopes(accountID: "a", listID: "l", keeping: newHistory, container: container)
+        #expect(try SyncImportCheckpoint.heldResources(id: hold, in: ModelContext(container)).mapValues(\.etag) == ["/one/item.ics": "e1"])
+        #expect(try SyncImportCheckpoint.heldResources(id: other, in: ModelContext(container)).isEmpty)
+    }
+
+    @Test("A manual retry makes a strong ETag hold eligible for another body read")
+    func manualRetryBypassesStrongHoldCache() async throws {
+        let container = try DAVSyncScenario.container()
+        let holdID = SyncImportCheckpoint.holdIdentity(accountID: "a", listID: "l",
+            baseURL: "https://fixture.invalid", username: "u")
+        let context = ModelContext(container)
+        try SyncImportCheckpoint.updateHolds([
+            ParsedRemoteTask(href: "/one/item.ics", etag: "strong-e1", todo: nil, shape: .malformed)
+        ], id: holdID, in: context)
+        try context.save()
+        let held = try #require(try SyncImportCheckpoint.heldResources(id: holdID, in: ModelContext(container))["/one/item.ics"])
+        #expect(held.isCached)
+        let manuallyEligible = SyncResourceState.ReadBackoff.$isUserRequested.withValue(true) {
+            !held.isCached
+        }
+        #expect(manuallyEligible)
+    }
+
+    @Test("A changed revision bypasses an old read hold even when it matches a local receipt", arguments: [false, true])
+    func changedReadHoldIsImmediatelyEligible(memberFailure: Bool) throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        _ = try DAVSyncScenario.account(in: container)
+        let account = try #require(try context.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        context.insert(list)
+        try context.save()
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let failed = CalDAVClient.RemoteResource(href: "/one/item.ics", etag: "e2")
+        let restored = CalDAVClient.RemoteResource(href: failed.href, etag: "e1")
+        let now = Date(timeIntervalSince1970: 1_000)
+        if memberFailure {
+            try SyncResourceState.recordUnavailable(failed, status: 404, in: scope, now: now, container: container)
+        } else {
+            try SyncResourceState.recordSizeLimit(failed, in: scope, now: now, container: container)
+        }
+        let retry = try #require(try SyncResourceState.readBackoffs([restored], in: scope, now: now, container: container)[restored.href])
+        #expect(!retry.isWaiting)
+        #expect(retry.status == (memberFailure ? 404 : 413))
+    }
+
+    @Test("A singleton transport refusal backs off by member and resets on a new ETag")
+    func sizeLimitBackoff() throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        _ = try DAVSyncScenario.account(in: container)
+        let account = try #require(try context.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        context.insert(list)
+        try context.save()
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let old = CalDAVClient.RemoteResource(href: "/one/item.ics", etag: "a")
+        let new = CalDAVClient.RemoteResource(href: old.href, etag: "b")
+        let sibling = CalDAVClient.RemoteResource(href: "/one/other.ics", etag: old.etag)
+        let epoch = Date(timeIntervalSince1970: 1000)
+        for (attempt, wait) in [(0, 600), (600, 3600), (4200, 86400)] {
+            let date = epoch.addingTimeInterval(Double(attempt))
+            try SyncResourceState.recordSizeLimit(old, in: scope, now: date, container: container)
+            let waiting = try SyncResourceState.readBackoffs([old, sibling], in: scope,
+                now: date.addingTimeInterval(Double(wait - 1)), container: container)
+            #expect(waiting[old.href]?.isWaiting == true && waiting[sibling.href] == nil)
+            let expired = try SyncResourceState.readBackoffs([old], in: scope,
+                now: date.addingTimeInterval(Double(wait)), container: container)
+            #expect(expired[old.href]?.isWaiting == (attempt == 4200))
+            let manual = try SyncResourceState.ReadBackoff.$isUserRequested.withValue(true) {
+                try SyncResourceState.readBackoffs([old], in: scope, now: date, container: container)
+            }
+            #expect(manual[old.href]?.isWaiting == false)
+            #expect(try SyncResourceState.readBackoffs([new], in: scope, now: date, container: container)[new.href]?.isWaiting == false)
+        }
+        let last = epoch.addingTimeInterval(4300)
+        try SyncResourceState.recordSizeLimit(new, in: scope, now: last, container: container)
+        #expect(try SyncResourceState.readBackoffs([new], in: scope,
+            now: last.addingTimeInterval(600), container: container)[new.href]?.isWaiting == false)
+        let proof = try #require(try SyncResourceState.read(scope: scope, href: new.href, in: ModelContext(container)))
+        #expect(proof.shape == .sizeLimited)
+        #expect(throws: SyncResourceState.Hold.self) { try proof.requireSupported() }
+    }
+
+    @Test("Local response limits persist without inventing an HTTP status")
+    func localSizeLimitBackoff() throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        _ = try DAVSyncScenario.account(in: container)
+        let account = try #require(try context.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        context.insert(list)
+        try context.save()
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let member = CalDAVClient.RemoteResource(href: "/one/item.ics", etag: "a")
+        let now = Date(timeIntervalSince1970: 1_000)
+        try SyncResourceState.recordSizeLimit(member, in: scope, now: now, container: container, localLimit: true)
+        let retry = try #require(try SyncResourceState.readBackoffs([member], in: scope, now: now, container: container)[member.href])
+        #expect(retry.status == nil)
+        #expect(retry.isWaiting)
+        let changed = CalDAVClient.RemoteResource(href: member.href, etag: "b")
+        #expect(try SyncResourceState.readBackoffs([changed], in: scope, now: now, container: container)[member.href]?.isWaiting == false)
+    }
+
     @Test("Scopes cannot share a path-only token and identity changes invalidate the baseline")
     func scopeIdentity() throws {
         let baseline = SyncImportCheckpoint.identity(accountID: "a", listID: "l", baseURL: "https://fixture.invalid", username: "u", months: 3)

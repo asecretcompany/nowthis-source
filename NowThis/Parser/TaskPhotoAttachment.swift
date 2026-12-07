@@ -49,6 +49,10 @@ struct TaskPhotoAttachment: Sendable, Equatable {
             originalRequested: parameters["X-NOWTHIS-ORIGINAL"] == "TRUE")
     }
 
+    var referencesNextcloudOriginal: Bool {
+        originalRequested || originalFileID != nil || folderFileID != nil
+    }
+
     var contentLine: String? {
         guard let uuid = UUID(uuidString: id), Self.validPreview(previewData),
               Self.validFileID(originalFileID), Self.validFileID(folderFileID) else { return nil }

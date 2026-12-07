@@ -6,6 +6,49 @@ final class PerformanceJourneysTests: XCTestCase {
     private static var resetProfiles = Set<String>()
 
     @MainActor
+    func testMatrixAccessibilityTextUsesFullWidthScrollableRows() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-performance-task-count", "80", "-performance-list-count", "4", "-performance-fixture-reset",
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+            "-tabBarVisible", #""[\"matrix\"]""#, "-startupScreen", "tab:matrix"
+        ]
+        app.launch()
+        defer {
+            app.terminate()
+            XCUIDevice.shared.orientation = .portrait
+        }
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
+        if allow.waitForExistence(timeout: 2) { allow.tap() }
+        XCTAssertTrue(app.navigationBars["Matrix"].waitForExistence(timeout: 10))
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Fixture task ")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+        XCTAssertGreaterThan(row.frame.width, app.windows.firstMatch.frame.width * 0.7,
+                             "Accessibility text needs a full-width quadrant and row.")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Matrix accessibility text portrait"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let scroll = app.scrollViews.firstMatch
+        XCTAssertTrue(scroll.exists)
+        scroll.swipeUp()
+        XCTAssertTrue(app.navigationBars["Matrix"].exists)
+        scroll.swipeDown()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let window = app.windows.firstMatch
+        let deadline = Date().addingTimeInterval(5)
+        while window.frame.width <= window.frame.height && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertGreaterThan(window.frame.width, window.frame.height)
+        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+        XCTAssertGreaterThan(row.frame.width, window.frame.width * 0.7)
+    }
+
+    @MainActor
     func testColdLaunchMetric() {
         let seedLaunch = launchFixture(taskCount: 10_000, listCount: 100)
         XCTAssertTrue(seedLaunch.tabBars.buttons["Tasks"].waitForExistence(timeout: 10))

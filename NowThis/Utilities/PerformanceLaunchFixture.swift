@@ -2,6 +2,7 @@ import Foundation
 import SwiftData
 #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
 import AuthenticationServices
+import CoreFoundation
 import Security
 import SwiftUI
 import Synchronization
@@ -17,6 +18,8 @@ enum PerformanceLaunchFixture {
     private static let listCountArgument = "-performance-list-count"
     private static let resetArgument = "-performance-fixture-reset"
     private static let missingCredentialsArgument = "-performance-missing-credentials"
+    private static let unreachableCaptureServerArgument = "-performance-unreachable-capture-server"
+    private static let unreachableCaptureAccountID = "performance-unreachable-capture"
 
     static var isEnabled: Bool {
         #if NOWTHIS_PERFORMANCE_FIXTURES
@@ -25,6 +28,14 @@ enum PerformanceLaunchFixture {
         false
         #endif
     }
+
+    #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
+    static func checkBatchSave() throws {
+        if isEnabled && ProcessInfo.processInfo.arguments.contains("-performance-batch-save-failure") {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+    }
+    #endif
 
     private static var loginIsEnabled: Bool {
         #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
@@ -71,7 +82,7 @@ enum PerformanceLaunchFixture {
     static func loginAccountManager(in context: ModelContext) -> AccountManager {
         #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
         if loginIsEnabled {
-            return AccountManager(modelContext: context, keychainManager: PerformanceLoginCredentials.keychain)
+            return AccountManager(modelContext: context, keychainManager: PerformanceFixtureCredentials.keychain)
         }
         #endif
         return AccountManager(modelContext: context)
@@ -82,6 +93,40 @@ enum PerformanceLaunchFixture {
         var commands = commands
         commands.syncAfterAccountAdded = { _ in }
         return commands
+    }
+
+    static func makeSyncEngine() -> SyncEngine {
+        #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
+        if isEnabled && PerformanceAccountDeletion.run != nil {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PerformanceAccountDeletionProtocol.self]
+            return SyncEngine(calDAVClient: CalDAVClient(configuration: configuration))
+        }
+        #endif
+        return SyncEngine()
+    }
+
+    static func accountRemovalManager(in context: ModelContext) -> AccountManager {
+        #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
+        if isEnabled && PerformanceAccountDeletion.run != nil {
+            return AccountManager(modelContext: context, keychainManager: PerformanceFixtureCredentials.keychain)
+        }
+        #endif
+        return AccountManager(modelContext: context)
+    }
+
+    static func syncKeychain() -> KeychainManager {
+        #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
+        if isEnabled && PerformanceAccountDeletion.run != nil {
+            PerformanceFixtureCredentials.seed(password: "performance-fixture", accountID: PerformanceAccountDeletion.accountID)
+            return PerformanceFixtureCredentials.keychain
+        }
+        if isEnabled && ProcessInfo.processInfo.arguments.contains(unreachableCaptureServerArgument) {
+            PerformanceFixtureCredentials.seed(password: "performance-fixture", accountID: unreachableCaptureAccountID)
+            return PerformanceFixtureCredentials.keychain
+        }
+        #endif
+        return KeychainManager()
     }
 
     static func openIfRequested() throws -> ModelContainer? {
@@ -103,6 +148,17 @@ enum PerformanceLaunchFixture {
         let filterRepair = arguments.contains("-performance-filter-repair-fixture")
         let sectionedSearch = arguments.contains("-performance-sectioned-search-fixture")
         let readOnlyTask = arguments.contains("-performance-read-only-task-fixture")
+        let calDAVSeries = arguments.contains("-performance-caldav-series-fixture")
+        let tagHierarchy = arguments.contains("-performance-tag-hierarchy-fixture")
+        let noWritableLists = arguments.contains("-performance-no-writable-lists")
+        let unreachableCaptureServer = arguments.contains(unreachableCaptureServerArgument)
+        #if targetEnvironment(simulator)
+        let accountDeletionRun = PerformanceAccountDeletion.run
+        let hasUnsyncedTask = arguments.contains("-performance-account-deletion-unsynced")
+        let accountDeletionProfile = accountDeletionRun == nil ? "" : (hasUnsyncedTask ? "-deletion-recovery" : "-deletion-synced")
+        #else
+        let accountDeletionProfile = ""
+        #endif
         guard (1...50_000).contains(taskCount), (1...100).contains(listCount) else {
             throw FixtureError.invalidCounts(taskCount: taskCount, listCount: listCount)
         }
@@ -123,6 +179,12 @@ enum PerformanceLaunchFixture {
             + (filterRepair ? "-filter-repair" : "")
             + (sectionedSearch ? "-sectioned-search" : "")
             + (readOnlyTask ? "-read-only-task" : "")
+            + (calDAVSeries ? "-caldav-series" : "")
+            + (tagHierarchy ? "-tag-hierarchy" : "")
+            + (noWritableLists ? "-no-writable-lists" : "")
+            + (unreachableCaptureServer ? "-unreachable-capture-server" : "")
+            + accountDeletionProfile
+            + (arguments.contains("-performance-compact-row-fixture") ? "-compact-rows" : "")
         let profileDirectory = documentsURL.appendingPathComponent(profile, isDirectory: true)
         let storeURL = profileDirectory.appendingPathComponent("Performance.store")
         let seedMarkerURL = profileDirectory.appendingPathComponent("seed-complete")
@@ -150,6 +212,14 @@ enum PerformanceLaunchFixture {
         let container = try ModelContainer(for: schema, configurations: [configuration])
 
         if !fileManager.fileExists(atPath: seedMarkerURL.path) {
+            #if targetEnvironment(simulator)
+            if accountDeletionRun != nil {
+                try PerformanceAccountDeletion.seed(in: container.mainContext, taskCount: taskCount,
+                                                    hasUnsyncedTask: hasUnsyncedTask)
+                try Data("ready".utf8).write(to: seedMarkerURL, options: .atomic)
+                return container
+            }
+            #endif
             try seed(container: container, taskCount: taskCount, listCount: listCount)
             if missingCredentials {
                 let context = container.mainContext
@@ -160,9 +230,53 @@ enum PerformanceLaunchFixture {
             if filterRepair { try seedFilterRepair(in: container.mainContext) }
             if sectionedSearch { try seedSectionedSearch(in: container.mainContext) }
             if readOnlyTask { try seedReadOnlyTask(in: container.mainContext) }
+            if calDAVSeries { try seedCalDAVSeries(in: container.mainContext) }
+            if tagHierarchy { try seedTagHierarchy(in: container.mainContext) }
+            if noWritableLists {
+                let context = container.mainContext
+                for list in try context.fetch(FetchDescriptor<TaskList>()) { list.isReadOnly = true }
+                try context.save()
+            }
+            if unreachableCaptureServer {
+                try seedUnreachableCaptureAccount(in: container.mainContext)
+            }
             try Data("ready".utf8).write(to: seedMarkerURL, options: .atomic)
         }
         return container
+    }
+
+    private static func seedUnreachableCaptureAccount(in context: ModelContext) throws {
+        // The reserved simulator's loopback port 1 has no DAV listener.
+        let account = ServerAccount(id: unreachableCaptureAccountID, displayName: "Unavailable capture server",
+                                    serverBaseURL: "https://127.0.0.1:1", username: "fixture")
+        context.insert(account)
+        for list in try context.fetch(FetchDescriptor<TaskList>()) { list.account = account }
+        try context.save()
+    }
+
+    private static func seedTagHierarchy(in context: ModelContext) throws {
+        let list = try context.fetch(FetchDescriptor<TaskList>()).first
+        let alpha = Tag(id: "fixture-alpha", name: "Alpha")
+        let beta = Tag(id: "fixture-beta", name: "Beta")
+        let root = TaskItem(title: "Hierarchy root")
+        let branch = TaskItem(title: "Hierarchy branch")
+        let child = TaskItem(title: "Alpha grandchild")
+        if ProcessInfo.processInfo.arguments.contains("-performance-compact-row-fixture") {
+            child.descriptionText = "Bring the release checklist"
+        }
+        let sibling = TaskItem(title: "Beta sibling")
+        branch.parentTask = root
+        child.parentTask = branch
+        sibling.parentTask = root
+        child.tags = [alpha]
+        sibling.tags = [beta]
+        context.insert(alpha)
+        context.insert(beta)
+        for task in [root, branch, child, sibling] {
+            task.taskList = list
+            context.insert(task)
+        }
+        try context.save()
     }
 
     private static func seedReadOnlyTask(in context: ModelContext) throws {
@@ -175,6 +289,26 @@ enum PerformanceLaunchFixture {
         let task = TaskItem(id: "performance-read-only-task", title: "Read-only due-date target")
         task.taskList = list
         task.isLocalOnly = false
+        context.insert(account)
+        context.insert(list)
+        context.insert(task)
+        try context.save()
+    }
+
+    private static func seedCalDAVSeries(in context: ModelContext) throws {
+        let account = ServerAccount(id: "performance-caldav-series-account", displayName: "Fixture series account",
+                                    serverBaseURL: "https://fixture-series.invalid", username: "fixture")
+        let list = TaskList(id: "performance-caldav-series-list", serverURL: "/dav/calendars/fixture/series/",
+                            name: "Fixture series list", colorHex: "#007AFF")
+        list.account = account
+        let task = TaskItem(id: "performance-caldav-series-task", title: "Repeating fixture task")
+        task.taskList = list
+        task.isLocalOnly = false
+        task.calDAVSeriesReadOnly = true
+        task.recurrenceRule = "FREQ=WEEKLY"
+        task.remoteHref = "/dav/calendars/fixture/series/task.ics"
+        task.etag = "\"fixture\""
+        task.notes = "Saved notes for the repeating series"
         context.insert(account)
         context.insert(list)
         context.insert(task)
@@ -306,6 +440,7 @@ enum PerformanceLaunchFixture {
         let today = Calendar.current.startOfDay(for: Date())
         let statuses: [TaskStatus] = [.needsAction, .inProcess, .completed]
         let priorities: [TaskPriority] = [.high, .medium, .low, .none]
+        let shortUndatedRows = ProcessInfo.processInfo.arguments.contains("-performance-compact-row-fixture")
         for index in 0..<taskCount {
             let task = TaskItem(
                 id: String(format: "performance-fixture-task-%08d", index),
@@ -315,15 +450,17 @@ enum PerformanceLaunchFixture {
             task.taskList = lists[index % listCount]
             task.createdDate = today
             task.lastModifiedDate = today
-            task.status = statuses[index % statuses.count]
-            task.priority = priorities[(index / 2) % priorities.count]
-            if index.isMultiple(of: 2) {
-                task.dueDate = Calendar.current.date(byAdding: .hour, value: 12, to: today)
-            } else {
-                let daysAhead = 1 + ((index / 2) % 7)
-                task.dueDate = Calendar.current.date(byAdding: .day, value: daysAhead, to: today)
+            if !shortUndatedRows {
+                task.status = statuses[index % statuses.count]
+                task.priority = priorities[(index / 2) % priorities.count]
+                if index.isMultiple(of: 2) {
+                    task.dueDate = Calendar.current.date(byAdding: .hour, value: 12, to: today)
+                } else {
+                    let daysAhead = 1 + ((index / 2) % 7)
+                    task.dueDate = Calendar.current.date(byAdding: .day, value: daysAhead, to: today)
+                }
+                task.isDueDateOnly = true
             }
-            task.isDueDateOnly = true
             if task.status == .completed {
                 task.percentComplete = 100
                 task.completedDate = today
@@ -355,8 +492,154 @@ enum PerformanceLaunchFixture {
 }
 
 #if NOWTHIS_PERFORMANCE_FIXTURES && targetEnvironment(simulator)
-private enum PerformanceLoginCredentials {
+private enum PerformanceAccountDeletion {
+    static let accountID = "performance-account-deletion"
+    static let host = "account-deletion-fixture.invalid"
+    static let path = "/dav/tasks/"
+    static let endpoint = "https://" + host + path
+
+    static var run: UUID? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-performance-account-deletion-run"),
+              arguments.indices.contains(index + 1) else { return nil }
+        return UUID(uuidString: arguments[index + 1])
+    }
+
+    @MainActor
+    static func seed(in context: ModelContext, taskCount: Int, hasUnsyncedTask: Bool) throws {
+        let account = ServerAccount(id: accountID, displayName: "Fixture CalDAV deletion account",
+                                    serverBaseURL: endpoint, username: "fixture", mode: .caldav)
+        account.calDAVIdentityURL = endpoint
+        account.calDAVIsDirectCollection = true
+        context.insert(account)
+        let list = TaskList(serverURL: endpoint, name: "Fixture CalDAV deletion list", colorHex: "#007AFF")
+        list.account = account
+        context.insert(list)
+
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        for index in 0..<taskCount {
+            let task = TaskItem(title: String(format: "Fixture task %05d", index))
+            task.taskList = list
+            task.dueDate = calendar.date(byAdding: .day, value: index, to: today)
+            task.isDueDateOnly = true
+            task.remoteHref = path + task.uid + ".ics"
+            task.etag = "\"fixture\""
+            task.isLocalOnly = false
+            context.insert(task)
+        }
+        if hasUnsyncedTask {
+            let task = TaskItem(title: "Unsynced account deletion task")
+            task.taskList = list
+            task.dueDate = today
+            task.isDueDateOnly = true
+            task.isLocalOnly = true
+            task.isDirty = true
+            context.insert(task)
+        } else {
+            // Keep the full app shell available after deleting its only remote account.
+            context.insert(ServerAccount(vaultDisplayName: "Fixture control Vault"))
+        }
+        try context.save()
+    }
+
+    static func notification(_ event: String, run: UUID) -> CFNotificationName {
+        CFNotificationName("com.asecretcompany.nowthis.account-deletion-test.\(run.uuidString).\(event)" as CFString)
+    }
+}
+
+/// Hold the real sync engine's discovery response until the UI test has confirmed removal.
+private final class PerformanceAccountDeletionProtocol: URLProtocol, @unchecked Sendable {
+    private let gate = PerformanceAccountDeletionResponseGate()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host() == PerformanceAccountDeletion.host
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Task { @MainActor in
+            guard let run = PerformanceAccountDeletion.run, request.httpMethod == "PROPFIND",
+                  request.url?.absoluteString == PerformanceAccountDeletion.endpoint else {
+                client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+                return
+            }
+            gate.hold(run: run) { self.sendDiscoveryResponse() }
+        }
+    }
+
+    override func stopLoading() {
+        let gate = gate
+        Task { @MainActor in gate.stop() }
+    }
+
+    @MainActor
+    private func sendDiscoveryResponse() {
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: 207, httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Type": "application/xml"]) else { return }
+        let body = """
+            <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+              <d:response><d:href>\(PerformanceAccountDeletion.path)</d:href><d:propstat>
+                <d:prop>
+                  <d:displayname>Fixture CalDAV deletion list</d:displayname>
+                  <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                  <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+                  <d:current-user-privilege-set><d:privilege><d:all/></d:privilege></d:current-user-privilege-set>
+                </d:prop><d:status>HTTP/1.1 200 OK</d:status>
+              </d:propstat></d:response>
+            </d:multistatus>
+            """
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+private final class PerformanceAccountDeletionResponseGate {
+    private var release: CFNotificationName?
+    private var respond: (() -> Void)?
+    private var stopped = false
+
+    nonisolated init() {}
+
+    func hold(run: UUID, respond: @escaping () -> Void) {
+        guard !stopped else { return }
+        let name = PerformanceAccountDeletion.notification("release", run: run)
+        release = name
+        self.respond = respond
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(center, observer, { _, observer, _, _, _ in
+            guard let observer else { return }
+            let gate = Unmanaged<PerformanceAccountDeletionResponseGate>.fromOpaque(observer).takeUnretainedValue()
+            // The Darwin notification center delivers this callback on the main run loop.
+            MainActor.assumeIsolated {
+                let respond = gate.respond
+                gate.stop()
+                respond?()
+            }
+        }, name.rawValue, nil, .deliverImmediately)
+        CFNotificationCenterPostNotification(center, PerformanceAccountDeletion.notification("started", run: run), nil, nil, false)
+    }
+
+    func stop() {
+        stopped = true
+        respond = nil
+        guard let release else { return }
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), observer, release, nil)
+        self.release = nil
+    }
+}
+
+private enum PerformanceFixtureCredentials {
     private static let values = Mutex([String: Data]())
+
+    static func seed(password: String, accountID: String) {
+        values.withLock { $0[accountID] = Data(password.utf8) }
+    }
 
     static let keychain = KeychainManager(operations: .init(
         add: { query in

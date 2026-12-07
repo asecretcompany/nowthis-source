@@ -145,6 +145,11 @@ final class TaskItem {
     /// Full URL of this .ics resource on the CalDAV server.
     var calendarURL: String?
 
+    /// The CalDAV resource includes saved occurrences alongside the series master.
+    var calDAVSeriesReadOnly: Bool?
+
+    var isCalDAVSeriesReadOnly: Bool { calDAVSeriesReadOnly == true }
+
     /// True if this task has never been pushed to the server.
     var isLocalOnly: Bool
 

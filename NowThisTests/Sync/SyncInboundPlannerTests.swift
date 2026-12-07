@@ -132,7 +132,7 @@ struct SyncInboundPlannerTests {
             explicitHrefs: [leaf.remoteHref!], protectedUIDs: [])
 
         #expect(candidates == [SyncInboundPlanner.DeleteCandidate(taskID: leaf.id, uid: leaf.uid,
-            expectedHref: leaf.remoteHref, expectedListID: fixture.list.id)])
+            expectedHref: leaf.remoteHref, expectedListID: fixture.list.id, expectedETag: leaf.etag)])
         #expect(leaf.modelContext != nil)
         #expect(!fixture.context.hasChanges)
     }
@@ -166,6 +166,41 @@ struct SyncInboundPlannerTests {
             explicitHrefs: nil, protectedUIDs: [])
 
         #expect(candidates.isEmpty)
+    }
+
+    @Test("An unmatched manifest verifies eligible canonical hrefs in batches and protects live descendants")
+    func ambiguousManifestChecksMembers() async throws {
+        let fixture = try Fixture()
+        let scope = TaskPhotoOwnership.Scope(accountID: "account", listID: fixture.list.id,
+            collectionPath: "/list/", serverBaseURL: "https://fixture.invalid", username: "fixture")
+        let parent = fixture.task("parent")
+        let child = fixture.task("child", parent: parent)
+        child.remoteHref = "child.ics"
+        let present = fixture.task("present")
+        present.remoteHref = "https://fixture.invalid/list/present.ics"
+        fixture.task("dirty").isDirty = true
+        fixture.task("local").isLocalOnly = true
+        fixture.task("foreign").remoteHref = "https://other.invalid/list/foreign.ics"
+        for index in 0..<100 { fixture.task("gone-\(index)") }
+        try fixture.context.save()
+
+        actor Batches {
+            var calls: [[String]] = []
+            func record(_ hrefs: [String]) { calls.append(hrefs) }
+        }
+        let batches = Batches()
+        let candidates = try await fixture.planner.deletionCandidates(
+            manifest: [resource("/list/present.ics")], explicitHrefs: nil, protectedUIDs: [],
+            resourceScope: scope, confirmMissing: { hrefs in
+                await batches.record(hrefs)
+                return Set(hrefs).subtracting(["/list/child.ics"])
+            })
+        let calls = await batches.calls
+        let removed = Set((0..<100).map { "gone-\($0)" })
+        #expect(calls.map(\.count) == [100, 2])
+        #expect(Set(calls.flatMap { $0 }) == Set(removed.map { "/list/\($0).ics" }).union(["/list/parent.ics", "/list/child.ics"]))
+        #expect(Set(candidates.map(\.uid)) == removed)
+        withExtendedLifetime(fixture.container) {}
     }
 
     @Test("Empty manifests do not suppress authenticated explicit tombstones")

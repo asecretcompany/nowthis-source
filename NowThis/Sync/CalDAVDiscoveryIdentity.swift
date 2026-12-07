@@ -94,7 +94,7 @@ extension CalDAVDiscovery {
             return CalDAVClient.RemoteCalendar(href: href, displayName: calendar.displayName,
                 ctag: calendar.ctag, color: calendar.color, syncToken: calendar.syncToken,
                 supportsSyncCollection: calendar.supportsSyncCollection, deletedAtRaw: calendar.deletedAtRaw,
-                privileges: calendar.privileges)
+                privileges: calendar.privileges, usesNextcloudTrash: calendar.usesNextcloudTrash)
         }
         return try .init(live: calendars.live.map(adapt), trashed: calendars.trashed.map(adapt))
     }

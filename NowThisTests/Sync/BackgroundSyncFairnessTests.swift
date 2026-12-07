@@ -110,7 +110,10 @@ struct BackgroundSyncFairnessTests {
         let config = ScriptedDAVProtocol.install(host: host, responses: discovery + [
             .init(body: continuation), .init(status: 503, body: "unavailable")])
         let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
-            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)), writeAssertions: .init(begin: { _ in
+                Issue.record("BGTask-owned writes must use the background run budget")
+                return .invalid
+            }, end: { _ in Issue.record("Unexpected foreground assertion end during background refresh") }))
         let first = await engine.performBackgroundSyncOutcome(accountID: accountID, serverBaseURL: "https://" + host,
             credentials: .init(username: "fixture", password: "fixture"), modelContainer: container, reconcileNotifications: false)
         #expect(first.status == .partial)

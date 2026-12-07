@@ -3,7 +3,8 @@ import Foundation
 /// Serializes `TaskItem` models to RFC-5545 VTODO iCalendar format.
 ///
 /// Generates `.ics` file content suitable for PUT to a CalDAV server.
-/// All date-time values are emitted in UTC with the `Z` suffix.
+/// New date-time values are emitted in UTC; unchanged external dates retain
+/// their original representation and timezone definitions.
 struct ICalendarSerializer {
 
     // MARK: - Public API
@@ -63,16 +64,23 @@ struct ICalendarSerializer {
         lines.append("BEGIN:VCALENDAR")
         lines.append("VERSION:2.0")
         lines.append("PRODID:-//NowThis//NowThis iOS//EN")
+        lines.append(contentsOf: opaqueState.calendarProperties ?? [])
+        let baseline = opaqueState.dateBaseline
+        let dueLine = baseline.flatMap { $0.dueDate == dueDate && $0.dueDateOnly == isDueDateOnly ? $0.dueLine : nil }
+        let startLine = baseline.flatMap { $0.startDate == startDate && $0.startDateOnly == isStartDateOnly ? $0.startLine : nil }
+        if dueLine != nil || startLine != nil { lines.append(contentsOf: baseline?.timeZoneBlocks.flatMap { $0 } ?? []) }
         lines.append("BEGIN:VTODO")
 
         lines.append("UID:\(uid)")
         lines.append("DTSTAMP:\(formatDate(dtStamp))")
         lines.append("CREATED:\(formatDate(createdDate))")
         lines.append("LAST-MODIFIED:\(formatDate(lastModifiedDate))")
-        lines.append("SUMMARY:\(escapeText(summary))")
-
-        if let desc = description, !desc.isEmpty {
-            lines.append("DESCRIPTION:\(escapeText(desc))")
+        let retainedText = opaqueState.parameterizedTextLines ?? [:]
+        if let line = textLine("SUMMARY", value: summary, retained: retainedText["SUMMARY"]?.first) {
+            lines.append(line)
+        }
+        if let line = textLine("DESCRIPTION", value: description, retained: retainedText["DESCRIPTION"]?.first) {
+            lines.append(line)
         }
 
         lines.append("STATUS:\(status)")
@@ -86,7 +94,8 @@ struct ICalendarSerializer {
         }
 
         if let due = dueDate {
-            if isDueDateOnly {
+            if let dueLine { lines.append(dueLine) }
+            else if isDueDateOnly {
                 lines.append("DUE;VALUE=DATE:\(formatDateOnly(due))")
             } else {
                 lines.append("DUE:\(formatDate(due))")
@@ -95,8 +104,10 @@ struct ICalendarSerializer {
 
         if let start = startDate {
             if !omitsStart(startDate: start, dueDate: dueDate,
-                           isDueDateOnly: isDueDateOnly, isStartDateOnly: isStartDateOnly) {
-                if isStartDateOnly {
+                           isDueDateOnly: isDueDateOnly, isStartDateOnly: isStartDateOnly,
+                           opaqueState: opaqueState) {
+                if let startLine { lines.append(startLine) }
+                else if isStartDateOnly {
                     lines.append("DTSTART;VALUE=DATE:\(formatDateOnly(start))")
                 } else {
                     lines.append("DTSTART:\(formatDate(start))")
@@ -110,12 +121,11 @@ struct ICalendarSerializer {
         }
 
         if let categories {
-            let escaped = categories.map { escapeText($0) }
-            lines.append("CATEGORIES:\(escaped.joined(separator: ","))")
+            lines.append(contentsOf: categoryLines(categories, retained: retainedText["CATEGORIES"] ?? []))
         }
 
-        if let loc = location, !loc.isEmpty {
-            lines.append("LOCATION:\(escapeText(loc))")
+        if let line = textLine("LOCATION", value: location, retained: retainedText["LOCATION"]?.first) {
+            lines.append(line)
         }
 
         if let lat = latitude, let lon = longitude {
@@ -177,6 +187,45 @@ struct ICalendarSerializer {
     }
 
     // MARK: - Text Escaping (RFC-5545 §3.3.11)
+
+    private static func textLine(_ name: String, value: String?, retained: String?) -> String? {
+        var language: Substring?
+        if let retained, VTODOOpaqueState.safeParameterizedText(retained, name: name),
+           let original = ICalendarParser.textParameters(in: retained, name: name) {
+            if ICalendarParser.unescapeText(String(original.value)) == (value ?? "") { return retained }
+            language = original.language
+        }
+        guard let value, !value.isEmpty || name == "SUMMARY" else { return nil }
+        let parameter = language.map { ";" + $0 } ?? ""
+        return "\(name)\(parameter):\(escapeText(value))"
+    }
+
+    private static func categoryLines(_ categories: [String], retained: [String]) -> [String] {
+        var lines: [String] = []
+        var represented = Set<Int>()
+        for line in retained {
+            guard VTODOOpaqueState.safeParameterizedText(line, name: "CATEGORIES"),
+                  let property = ICalendarParser.textParameters(in: line, name: "CATEGORIES"),
+                  let names = try? ICalendarParser.categoryValues(property.value) else { continue }
+            let kept = names.filter { name in
+                guard let index = categories.firstIndex(where: { $0.localizedCaseInsensitiveCompare(name) == .orderedSame }) else {
+                    return false
+                }
+                represented.insert(index)
+                return true
+            }
+            if kept.count == names.count { lines.append(line) }
+            else if !kept.isEmpty {
+                let header = line[..<property.value.startIndex]
+                lines.append(header + kept.map(escapeText).joined(separator: ","))
+            }
+        }
+        let plain = categories.indices.filter { !represented.contains($0) }.map { escapeText(categories[$0]) }
+        if !plain.isEmpty || lines.isEmpty {
+            lines.append("CATEGORIES:" + plain.joined(separator: ","))
+        }
+        return lines
+    }
 
     /// Escapes text for iCalendar property values.
     ///
@@ -264,36 +313,25 @@ struct ICalendarSerializer {
 
     // MARK: - DTSTART Suppression
 
-    /// Whether a VTODO for these values will be written without its `DTSTART`.
-    ///
-    /// RFC 5545 requires `DUE` to be later than `DTSTART` in a VTODO, and
-    /// Sabre/DAV (snapd Nextcloud) rejects violations with a 415, so a start
-    /// that is not before the due date is left out of the payload.
-    ///
-    /// **The comparison respects the due value's type.** An all-day due is
-    /// stored as midnight UTC carrying a calendar date, and the task is due at
-    /// the *end* of that day. Comparing raw instants made every timed start on
-    /// the due day look late — so turning on Due Date and Start Date in one
-    /// sitting was enough to have the start silently dropped from the PUT.
-    /// Only that mixed case moves: two date-only values are both midnight UTC,
-    /// so comparing them already compares calendar days, and a same-day pair
-    /// must stay suppressed because as `DATE`s they would be equal rather than
-    /// strictly ordered.
-    ///
-    /// **Also read by the pull**, which is why it is a named rule rather than
-    /// an expression inside `serialize`. An omitted `DTSTART` never reached the
-    /// server, so a VTODO coming back without one does not mean the user
-    /// cleared it — and the applier needs to ask exactly the question that was
-    /// answered here, not a re-derivation of it that could drift.
+    /// Whether DTSTART must stay on-device because the emitted pair would
+    /// violate ordering, value-type, or floating-time constraints. The importer
+    /// uses the same decision when interpreting a missing server DTSTART.
     static func omitsStart(startDate: Date?,
                            dueDate: Date?,
                            isDueDateOnly: Bool,
-                           isStartDateOnly: Bool) -> Bool {
+                           isStartDateOnly: Bool,
+                           opaqueState: VTODOOpaqueState = .empty) -> Bool {
         guard let start = startDate, let due = dueDate else { return false }
-        let deadline = isDueDateOnly && !isStartDateOnly
-            ? DueDateHelper.effectiveDeadline(for: due, isDateOnly: true)
-            : due
-        return start >= deadline
+        guard isDueDateOnly == isStartDateOnly else { return true }
+        guard start < due else { return true }
+        guard !isDueDateOnly, let baseline = opaqueState.dateBaseline else { return false }
+        let dueLine = baseline.dueDate == dueDate && baseline.dueDateOnly == isDueDateOnly ? baseline.dueLine : nil
+        let startLine = baseline.startDate == startDate && baseline.startDateOnly == isStartDateOnly ? baseline.startLine : nil
+        func floating(_ line: String?) -> Bool {
+            guard let line else { return false } // New timed values are emitted in UTC.
+            return ICalendarParser.parseTZID(from: line) == nil && !ICalendarParser.splitProperty(line).value.hasSuffix("Z")
+        }
+        return floating(dueLine) != floating(startLine)
     }
 
     // MARK: - Duration Formatting

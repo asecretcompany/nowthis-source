@@ -170,6 +170,8 @@ struct PluralRuleGuardTests {
     /// Count-bearing catalog keys that are deliberately **not** plural-varied. Each needs a
     /// reason, and each reason has to be a fact about the value, not a hope about it.
     static let notPlural: [String: String] = [
+        "%lld selected": "Selection count using a standalone status label. No counted noun appears in any locale.",
+        "%lld edited": "Edit count using a standalone status label. No counted noun appears in any locale.",
         "sync.progress.count":
             "Completed/total progress ratio with no noun. The separate progress phase names tasks, "
             + "so neither number selects an inflected word.",

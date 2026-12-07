@@ -3,6 +3,20 @@ import Testing
 @testable import NowThis
 
 struct CalDAVDiscoveryHrefTests {
+    @Test func genericEndpointPreservesItsEncodedPathAndPort() throws {
+        let address = try CalDAVServerAddress.parse("  https://server.example:8443/remote.php/dav/a%2Fb/  ")
+        #expect(address.url.absoluteString == "https://server.example:8443/remote.php/dav/a%2Fb/")
+    }
+
+    @Test(arguments: ["http://example.com/dav", "https://user@example.com/dav", "https://example.com/dav?q=1",
+                      "https://example.com/dav#fragment", "https://example.com/invalid%zz", "https://example.com:0/dav",
+                      "https://example.com/%2E%2E/dav", "https://example.com:65536/dav"])
+    func genericEndpointRejectsUntrustedAddresses(_ address: String) {
+        #expect(throws: CalDAVServerAddress.ParseError.self) {
+            try CalDAVServerAddress.parse(address)
+        }
+    }
+
     @Test(arguments: [
         ("https://example.com/a%2Fb/", "https://example.com/a%2Fb/"),
         ("/a%25b/", "https://example.com/a%25b/"),

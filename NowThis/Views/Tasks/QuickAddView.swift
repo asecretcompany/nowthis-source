@@ -11,6 +11,12 @@ import SwiftData
 ///
 /// Matched tokens appear as preview chips below the text field.
 struct QuickAddView: View {
+    struct InlineDraft {
+        let title: String
+        let dueDate: Date?
+        let isDueDateOnly: Bool
+    }
+
     struct Destination: Equatable {
         let id: String
         let name: String
@@ -41,12 +47,15 @@ struct QuickAddView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var errorState = ErrorState()
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var syncScheduler: SyncScheduler
     @State private var creationDraft = TaskCreationDraft()
     @State private var taskTitle = ""
     @State private var selectedPriority: TaskPriority = .none
     @State private var dueDate: Date?
     @State private var hasDueDate = false
+    @State private var isAllDay = false
     @State private var recurrenceRule: String?
     @State private var parseResult = NaturalLanguageParser.ParseResult()
     @State private var displayedDestination: Destination?
@@ -59,11 +68,12 @@ struct QuickAddView: View {
     }
 
     private let defaultDestination: DefaultDestination
+    private let onAdd: () -> Void
     var defaultSmartList: SmartList?
     let calendarSelection: CalendarSelection?
 
     init(defaultList: TaskList?, defaultSmartList: SmartList? = nil, calendarSelection: CalendarSelection? = nil,
-         explicitListID: String? = nil) {
+         explicitListID: String? = nil, inlineDraft: InlineDraft? = nil, onAdd: @escaping () -> Void = {}) {
         if let explicitListID {
             if let defaultList, defaultList.id == explicitListID {
                 defaultDestination = .explicit(Destination(defaultList))
@@ -77,15 +87,32 @@ struct QuickAddView: View {
         }
         self.defaultSmartList = defaultSmartList
         self.calendarSelection = calendarSelection
+        self.onAdd = onAdd
+        self._taskTitle = State(initialValue: inlineDraft?.title ?? "")
         self._displayedDestination = State(initialValue: calendarSelection?.destination)
-        // Pre-fill the due date from the resolved contextual/per-list/global
-        // default so Quick Add matches the inline add bar. The resolver already
-        // bakes the default due time onto the date, so surface it directly in the
-        // picker as a timed value.
-        if let due = calendarSelection?.date ?? NewTaskDefaults.resolve(smartList: defaultSmartList, list: defaultList).dueDate {
-            self._hasDueDate = State(initialValue: true)
-            self._dueDate = State(initialValue: due)
+        let prefersAllDay = TaskDefaultsPreferences.dueDateType == .allDay
+        let initialDate: Date?
+        let isStoredDateOnly: Bool
+        if let inlineDraft {
+            // A nil date here is the user's explicit "No date" choice.
+            initialDate = inlineDraft.dueDate
+            isStoredDateOnly = inlineDraft.isDueDateOnly
+        } else if let calendarSelection {
+            initialDate = calendarSelection.date
+            isStoredDateOnly = false
+        } else {
+            let defaults = NewTaskDefaults.resolve(smartList: defaultSmartList, list: defaultList)
+            initialDate = defaults.dueDate
+            isStoredDateOnly = defaults.isDueDateOnly
         }
+        // The picker displays a local calendar day. Date-only tasks store that day in UTC.
+        let pickerDate = isStoredDateOnly
+            ? initialDate.map { DueDateHelper.localStartOfDay(for: $0, isDateOnly: true) }
+            : initialDate
+        self._hasDueDate = State(initialValue: initialDate != nil)
+        self._dueDate = State(initialValue: pickerDate)
+        self._isAllDay = State(initialValue: initialDate == nil || calendarSelection != nil
+            ? prefersAllDay : isStoredDateOnly)
     }
 
     var body: some View {
@@ -93,7 +120,7 @@ struct QuickAddView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     TaskTitleField(title: $taskTitle, isFocused: $isFocused)
-                        .onChange(of: taskTitle) { _, newValue in
+                        .onChange(of: taskTitle, initial: true) { _, newValue in
                             parseResult = (try? TaskTextValidation.quickAdd(newValue)) ?? NaturalLanguageParser.ParseResult()
                         }
 
@@ -119,6 +146,7 @@ struct QuickAddView: View {
                         priority: $selectedPriority,
                         hasDueDate: $hasDueDate,
                         dueDate: $dueDate,
+                        isAllDay: $isAllDay,
                         recurrenceRule: $recurrenceRule
                     )
                 }
@@ -159,12 +187,12 @@ struct QuickAddView: View {
                 // still goes through the review check on Add if it later changes.
                 if displayedDestination == nil { refreshCalendarDestination() }
             }
-            .animation(.easeInOut(duration: 0.2), value: hasTokens)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: hasTokens)
         }
-        .presentationDetents([.medium])
+        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
         .interactiveDismissDisabled(!taskTitle.isEmpty)
         .onDisappear { creationDraft.discardOwnedChanges() }
-        .blocksTaskLinks()
+        .blocksTaskLinks(isQuickAdd: true)
     }
 
     /// True if the parser found any tokens.
@@ -188,7 +216,8 @@ struct QuickAddView: View {
         guard !trimmed.isEmpty else { return }
 
         Self.commitCreation(title: trimmed, parseResult: parseResult, selectedPriority: selectedPriority,
-            pickerDate: hasDueDate ? (dueDate ?? Date()) : nil, recurrenceRule: recurrenceRule,
+            pickerDate: hasDueDate ? (dueDate ?? Date()) : nil, pickerIsAllDay: isAllDay,
+            recurrenceRule: recurrenceRule,
             defaultList: nil, capturedDefault: defaultDestination, calendarSelection: calendarSelection,
             displayedDestination: displayedDestination,
             creationDraft: creationDraft, modelContext: modelContext, errorState: errorState,
@@ -200,7 +229,8 @@ struct QuickAddView: View {
 
     @MainActor
     static func commitCreation(title trimmed: String, parseResult: NaturalLanguageParser.ParseResult,
-                               selectedPriority: TaskPriority, pickerDate: Date?, recurrenceRule: String?,
+                               selectedPriority: TaskPriority, pickerDate: Date?, pickerIsAllDay: Bool = false,
+                               recurrenceRule: String?,
                                defaultList: TaskList?, capturedDefault: DefaultDestination? = nil,
                                calendarSelection: CalendarSelection?,
                                displayedDestination: Destination?, creationDraft: TaskCreationDraft,
@@ -263,7 +293,7 @@ struct QuickAddView: View {
             return
         }
 
-        Self.applyDueDate(parseResult, pickerDate: pickerDate, to: task)
+        Self.applyDueDate(parseResult, pickerDate: pickerDate, pickerIsAllDay: pickerIsAllDay, to: task)
 
         task.recurrenceRule = recurrenceRule
 
@@ -326,6 +356,7 @@ struct QuickAddView: View {
 
         HapticManager.success()
         IntentDonationManager.donateCreateTask(title: title, list: donationList)
+        onAdd()
         dismiss()
     }
 
@@ -381,10 +412,18 @@ struct QuickAddView: View {
         return try context.fetch(descriptor).first
     }
 
-    static func applyDueDate(_ result: NaturalLanguageParser.ParseResult, pickerDate: Date?, to task: TaskItem) {
-        // Parsed dates win. A picker or default date has a time, including on a draft retry.
-        task.dueDate = result.dueDate ?? pickerDate
-        task.isDueDateOnly = result.dueDate != nil && !result.dueHasTime
+    static func applyDueDate(_ result: NaturalLanguageParser.ParseResult, pickerDate: Date?,
+                             pickerIsAllDay: Bool = false, to task: TaskItem) {
+        if let parsedDate = result.dueDate {
+            task.dueDate = parsedDate
+            task.isDueDateOnly = !result.dueHasTime
+        } else if let pickerDate, pickerIsAllDay {
+            task.dueDate = DueDateHelper.dateOnlyValue(for: pickerDate)
+            task.isDueDateOnly = true
+        } else {
+            task.dueDate = pickerDate
+            task.isDueDateOnly = false
+        }
     }
 
     static func applyDefaultReminder(to task: TaskItem, calendarReminderEnabled: Bool?) {
@@ -495,60 +534,96 @@ private struct TokenChip: View {
 // MARK: - Title Field
 
 private struct TaskTitleField: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var title: String
     var isFocused: FocusState<Bool>.Binding
 
     var body: some View {
-        TextField("What do you need to do?", text: $title, axis: .vertical)
-            .font(.title3)
-            .focused(isFocused)
-            .lineLimit(1...3)
-            .padding(16)
-            .glassBackground(in: RoundedRectangle(cornerRadius: 14))
-            .accessibilityLabel("Task title")
-            .accessibilityHint("Type a task name. Use !high for priority, #list for list, @tag for tags, or date words like tomorrow")
+        TextField(text: $title, axis: .vertical) {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text("Task title")
+            } else {
+                Text("What do you need to do?")
+            }
+        }
+        .font(.title3)
+        .focused(isFocused)
+        .lineLimit(1...3)
+        .padding(16)
+        .glassBackground(in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityLabel("Task title")
+        .accessibilityHint("Type a task name. Use !high for priority, #list for list, @tag for tags, or date words like tomorrow")
     }
 }
 
 // MARK: - Quick Options
 
 private struct QuickOptionsBar: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var priority: TaskPriority
     @Binding var hasDueDate: Bool
     @Binding var dueDate: Date?
+    @Binding var isAllDay: Bool
     @Binding var recurrenceRule: String?
 
     var body: some View {
         VStack(spacing: 12) {
-            // Scrolls horizontally rather than compressing. The three chips fit side by
-            // side in English; in German "Fälligkeitsdatum" and "Wiederholen" do not, and
-            // a plain HStack squeezed each capsule until SwiftUI hyphen-broke the labels
-            // across two and three lines ("Wie-der-holen") at three different heights.
-            // Same pattern the filter row on the task list already uses.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    PriorityPicker(priority: $priority)
-                    DueDateToggle(hasDueDate: $hasDueDate, dueDate: $dueDate)
-                    RepeatToggle(recurrenceRule: $recurrenceRule)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) { options }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) { options }
+                        .padding(.horizontal, 1)
                 }
-                .padding(.horizontal, 1)   // keeps the capsule glass edges from clipping
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollBounceBehavior(.basedOnSize)
 
             if hasDueDate {
+                Toggle("All Day", isOn: $isAllDay)
+                    .onChange(of: isAllDay) { _, allDay in
+                        if !allDay, let date = dueDate {
+                            dueDate = DueDateHelper.timedValue(for: date,
+                                minutesSinceMidnight: TaskDefaultsPreferences.dueTimeMinutes)
+                        }
+                    }
                 DatePicker(
                     "Due Date",
                     selection: Binding(
                         get: { dueDate ?? Date() },
                         set: { dueDate = $0 }
                     ),
-                    displayedComponents: [.date, .hourAndMinute]
+                    displayedComponents: isAllDay ? .date : [.date, .hourAndMinute]
                 )
                 .datePickerStyle(.compact)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: hasDueDate)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: hasDueDate)
+    }
+
+    @ViewBuilder
+    private var options: some View {
+        PriorityPicker(priority: $priority)
+        DueDateToggle(hasDueDate: $hasDueDate, dueDate: $dueDate)
+        RepeatToggle(recurrenceRule: $recurrenceRule)
+    }
+}
+
+private struct QuickOptionLabelStyle: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    func body(content: Content) -> some View {
+        content
+            .font(.subheadline)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .glassBackground(in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 }
 
@@ -566,11 +641,7 @@ private struct PriorityPicker: View {
             }
         } label: {
             Label("Priority", systemImage: priorityIcon)
-                .font(.subheadline)
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .glassBackground(in: Capsule())
+                .modifier(QuickOptionLabelStyle())
         }
         .accessibilityLabel("Priority")
         .accessibilityValue(priority.displayName)
@@ -593,11 +664,7 @@ private struct DueDateToggle: View {
             }
         } label: {
             Label("Due Date", systemImage: hasDueDate ? "calendar.badge.checkmark" : "calendar")
-                .font(.subheadline)
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .glassBackground(in: Capsule())
+                .modifier(QuickOptionLabelStyle())
         }
         .accessibilityLabel(String(localized: "quickAdd.a11y.dueDate",
                                    defaultValue: "Due date",
@@ -626,11 +693,7 @@ private struct RepeatToggle: View {
             showingRecurrenceSheet = true
         } label: {
             Label(displayText, systemImage: "repeat")
-                .font(.subheadline)
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .glassBackground(in: Capsule())
+                .modifier(QuickOptionLabelStyle())
         }
         .sheet(isPresented: $showingRecurrenceSheet) {
             RecurrencePickerSheet(recurrenceRule: $recurrenceRule)

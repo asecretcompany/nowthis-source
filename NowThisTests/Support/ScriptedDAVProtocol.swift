@@ -9,13 +9,14 @@ final class ScriptedDAVProtocol: URLProtocol, @unchecked Sendable {
         let body: Data
         let ifMatch: String?
         let ifNoneMatch: String?
+        let cachePolicy: URLRequest.CachePolicy
         let depth: String?
         let basicAuthUsername: String?
         let authorizationLabel: String?
         var bodyBytes: Int { body.count }
     }
     struct Response: Sendable {
-        var status = 207
+        var status: Int? = nil
         var body: String
         var headers: [String: String] = [:]
         var gate: Gate? = nil
@@ -94,7 +95,7 @@ final class ScriptedDAVProtocol: URLProtocol, @unchecked Sendable {
         let recorded = RecordedRequest(
             method: request.httpMethod ?? "", url: request.url!, path: request.url!.path,
             body: body, ifMatch: request.value(forHTTPHeaderField: "If-Match"),
-            ifNoneMatch: request.value(forHTTPHeaderField: "If-None-Match"),
+            ifNoneMatch: request.value(forHTTPHeaderField: "If-None-Match"), cachePolicy: request.cachePolicy,
             depth: request.value(forHTTPHeaderField: "Depth"),
             basicAuthUsername: Self.basicAuthUsername(request), authorizationLabel: authorizationLabel)
         Self.state.requests[host, default: []].append(recorded)
@@ -110,7 +111,8 @@ final class ScriptedDAVProtocol: URLProtocol, @unchecked Sendable {
             if let code = response.errorCode {
                 client?.urlProtocol(self, didFailWithError: URLError(code)); return
             }
-            let http = HTTPURLResponse(url: response.responseURL ?? request.url!, statusCode: response.status,
+            let status = response.status ?? (request.httpMethod == "GET" ? 200 : 207)
+            let http = HTTPURLResponse(url: response.responseURL ?? request.url!, statusCode: status,
                                        httpVersion: "HTTP/1.1", headerFields: response.headers)!
             if let destination = response.redirectURL {
                 client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination), redirectResponse: http)

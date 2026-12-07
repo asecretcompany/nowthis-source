@@ -12,11 +12,14 @@ actor SyncInboundPlanner {
         let parentID: String?
     }
 
+    typealias ConfirmMissing = @Sendable ([String]) async throws -> Set<String>
+
     struct DeleteCandidate: Sendable, Equatable {
         let taskID: String
         let uid: String
         let expectedHref: String?
         let expectedListID: String
+        let expectedETag: String?
     }
 
     private struct TaskValue: Sendable {
@@ -29,6 +32,10 @@ actor SyncInboundPlanner {
         let isDirty: Bool
         let isLocalOnly: Bool
         let isDeletedLocally: Bool
+
+        var canDelete: Bool {
+            href?.isEmpty == false && !isDirty && !isDeletedLocally && !(isLocalOnly && etag == nil)
+        }
     }
 
     private let container: ModelContainer
@@ -59,9 +66,10 @@ actor SyncInboundPlanner {
     /// Every retained descendant protects its complete ancestor chain from cascade deletion.
     func deletionCandidates(manifest: [CalDAVClient.RemoteResource]?, explicitHrefs: [String]?,
                             protectedUIDs: Set<String>,
-                            resourceScope: TaskPhotoOwnership.Scope? = nil) async throws -> [DeleteCandidate] {
-        let explicit = Set(explicitHrefs ?? [])
-        guard manifest?.isEmpty == false || !explicit.isEmpty else { return [] }
+                            resourceScope: TaskPhotoOwnership.Scope? = nil,
+                            confirmMissing: ConfirmMissing? = nil) async throws -> [DeleteCandidate] {
+        let tombstones = Set(explicitHrefs ?? [])
+        guard manifest?.isEmpty == false || !tombstones.isEmpty || (manifest != nil && confirmMissing != nil) else { return [] }
         let tasks = try values(for: .deletionScan)
         let manifestHrefs = Set((manifest ?? []).map(\.href))
         // Resource filenames are not UIDs, and a manifest may also contain VEVENT/VJOURNAL.
@@ -71,11 +79,19 @@ actor SyncInboundPlanner {
         // Exact matches establish snapshot evidence. Other rows can be retained
         // by canonical membership inside the same authenticated collection.
         let collection: DAVCollectionScope?
-        if !manifestUIDs.isEmpty, let resourceScope {
+        if let resourceScope {
             collection = try DAVCollectionScope(baseURL: resourceScope.serverBaseURL,
                 calendarPath: resourceScope.collectionPath)
         } else {
             collection = nil
+        }
+        let explicit: Set<String>
+        if manifest != nil, manifestUIDs.isEmpty, let collection, let confirmMissing {
+            let missing = try await verifyAbsentHrefs(tasks: tasks, manifest: manifestHrefs, collection: collection,
+                protectedUIDs: protectedUIDs, confirmMissing: confirmMissing)
+            explicit = tombstones.union(missing)
+        } else {
+            explicit = tombstones
         }
         // Preserve the existing UID policy, including duplicate UIDs at different hrefs.
         let explicitSurvivors = Set(tasks.lazy.filter { task in
@@ -86,8 +102,7 @@ actor SyncInboundPlanner {
         for task in tasks {
             if let parentID = task.parentID { parentIDs[task.id] = parentID }
             // Older imported rows can retain isLocalOnly despite a confirmed server ETag.
-            guard let href = task.href, !href.isEmpty,
-                  !task.isDirty, !(task.isLocalOnly && task.etag == nil), !task.isDeletedLocally,
+            guard let href = task.href, task.canDelete,
                   !protectedUIDs.contains(task.uid) else { continue }
             // No matched task UIDs means no reliable evidence for snapshot absence.
             let absent = !manifestUIDs.isEmpty && !manifestUIDs.contains(task.uid)
@@ -119,8 +134,31 @@ actor SyncInboundPlanner {
             let secondDepth = depths[second.id] ?? 0
             return firstDepth == secondDepth ? first.id < second.id : firstDepth > secondDepth
         }.map { task in
-            DeleteCandidate(taskID: task.id, uid: task.uid, expectedHref: task.href, expectedListID: listID)
+            DeleteCandidate(taskID: task.id, uid: task.uid, expectedHref: task.href, expectedListID: listID, expectedETag: task.etag)
         }
+    }
+
+    /// Only a successful resource-level check can confirm an omission from a manifest
+    /// without a local match. Return saved spellings for the usual UID and cascade checks.
+    private func verifyAbsentHrefs(tasks: [TaskValue], manifest: Set<String>, collection: DAVCollectionScope,
+        protectedUIDs: Set<String>, confirmMissing: ConfirmMissing) async throws -> Set<String> {
+        var spellings: [String: Set<String>] = [:]
+        for task in tasks where task.canDelete && !protectedUIDs.contains(task.uid) {
+            guard let href = task.href, let canonical = try? collection.href(href),
+                  !manifest.contains(canonical) else { continue }
+            spellings[canonical, default: []].insert(href)
+        }
+        var confirmed = Set<String>()
+        let hrefs = spellings.keys.sorted()
+        for start in stride(from: 0, to: hrefs.count, by: 100) {
+            try Task.checkCancellation()
+            let batch = Array(hrefs[start..<min(start + 100, hrefs.count)])
+            let missing = try await confirmMissing(batch)
+            for href in batch where missing.contains(href) {
+                confirmed.formUnion(spellings[href] ?? [])
+            }
+        }
+        return confirmed
     }
 
     /// O(n) iterative depth calculation. Cycle members share depth zero; tails retain their

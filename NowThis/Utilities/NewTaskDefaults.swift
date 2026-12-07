@@ -29,6 +29,7 @@ enum NewTaskDefaults {
     ///     per-list override against the global default first).
     ///   - reminderEnabled: Whether a task that receives a due date also gets a
     ///     default reminder.
+    ///   - allDay: Whether to store the selected day as a date-only deadline.
     ///   - dueTimeMinutes: The default due time (minutes since local midnight) to
     ///     bake onto the due date. Defaults to the global ``TaskDefaultsPreferences``
     ///     value; injectable for tests.
@@ -38,6 +39,7 @@ enum NewTaskDefaults {
         smartList: SmartList?,
         rule: DefaultDueDateRule,
         reminderEnabled: Bool,
+        allDay: Bool = TaskDefaultsPreferences.dueDateType == .allDay,
         dueTimeMinutes: Int = TaskDefaultsPreferences.dueTimeMinutes,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -51,16 +53,13 @@ enum NewTaskDefaults {
             return Resolved(dueDate: nil, isDueDateOnly: false, reminderOffset: nil)
         }
 
-        // Bake the configured default due time onto the target day so the new task
-        // is a real *timed* task — its row shows a clock time instead of "All day".
-        // Users can switch it back to all-day from the task editor.
-        let dueDate = DueDateHelper.timedValue(
-            for: targetDay, minutesSinceMidnight: dueTimeMinutes, calendar: calendar
-        )
-        // Default reminders are opt-in; when enabled offset 0 fires at the due time.
+        let dueDate = allDay
+            ? DueDateHelper.dateOnlyValue(for: targetDay, calendar: calendar)
+            : DueDateHelper.timedValue(for: targetDay, minutesSinceMidnight: dueTimeMinutes, calendar: calendar)
+        // A zero offset uses the standard reminder anchor for the date type.
         let reminderOffset: Int? = reminderEnabled ? 0 : nil
 
-        return Resolved(dueDate: dueDate, isDueDateOnly: false, reminderOffset: reminderOffset)
+        return Resolved(dueDate: dueDate, isDueDateOnly: allDay, reminderOffset: reminderOffset)
     }
 
     /// Resolves defaults for a new task in `list`, reading per-list overrides and

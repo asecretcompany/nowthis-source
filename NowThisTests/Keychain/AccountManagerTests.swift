@@ -12,8 +12,253 @@ import Synchronization
 struct AccountManagerTests {
     private enum InjectedFailure: Error { case database }
 
-    enum NewAccountKind: CaseIterable { case vault, manual, loginFlow, withoutPassword }
+    enum NewAccountKind: CaseIterable { case vault, manual, loginFlow, withoutPassword, caldav }
     enum FailedEdit: CaseIterable { case keychain, database, invalidURL }
+    enum UntrustedDiscoveryResource: CaseIterable { case principal, home, collection }
+    enum ChangedCredentialScope: CaseIterable { case provider, identity, discoveryScope }
+
+    @Test("CalDAV accounts with the same login use separate saved identities and credentials")
+    @MainActor
+    func genericAccountsKeepDistinctCredentials() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storeURL = directory.appendingPathComponent("Accounts.store")
+        let container = try makeContainer(storeURL: storeURL)
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid:8443/dav%20root/"))
+        let work = try await manager.addCalDAVAccount(displayName: "Work", serverURL: endpoint,
+            username: "shared", password: "work-password",
+            discovery: genericDiscovery(home: "https://example.invalid:8443/dav%20root/work/",
+                                        principal: "https://example.invalid:8443/dav%20root/work-principal/"))
+        let personal = try await manager.addCalDAVAccount(displayName: "Personal", serverURL: endpoint,
+            username: "shared", password: "personal-password",
+            discovery: genericDiscovery(home: "https://example.invalid:8443/dav%20root/personal/"))
+
+        #expect(work.id != personal.id)
+        let reopened = try makeContainer(storeURL: storeURL)
+        let reopenedContext = reopened.mainContext
+        let accounts = try reopenedContext.fetch(FetchDescriptor<ServerAccount>())
+        let storedWork = try #require(accounts.first { $0.id == work.id })
+        let storedPersonal = try #require(accounts.first { $0.id == personal.id })
+        #expect(storedWork.mode.rawValue == "caldav")
+        #expect(storedWork.serverBaseURL == "https://example.invalid:8443/dav%20root/")
+        #expect(storedWork.calDAVIdentityURL == "https://example.invalid:8443/dav%20root/work-principal/")
+        #expect(storedPersonal.calDAVIdentityURL == "https://example.invalid:8443/dav%20root/personal/")
+        let reopenedManager = AccountManager(modelContext: reopenedContext, keychainManager: keychain.manager)
+        #expect(try await reopenedManager.getCredentials(for: storedWork.id)?.password == "work-password")
+        #expect(try await reopenedManager.getCredentials(for: storedPersonal.id)?.password == "personal-password")
+    }
+
+    @Test("CalDAV credential admission rejects a changed committed scope",
+          arguments: ChangedCredentialScope.allCases)
+    @MainActor
+    func genericCredentialScopePinsProviderAndIdentity(change: ChangedCredentialScope) async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+        let identity = "https://example.invalid/home/"
+        let discovery = try genericDiscovery(home: identity)
+        let account = try await manager.addCalDAVAccount(displayName: "Original", serverURL: endpoint,
+            username: "fixture", password: "secret", discovery: discovery)
+        let wrongScope = AccountCredentialScope(id: account.id, serverBaseURL: endpoint.absoluteString,
+            username: "fixture", mode: change == .provider ? .nextcloud : .caldav,
+            calDAVIdentityURL: change == .identity ? "https://example.invalid:443/home/" : identity,
+            calDAVIsDirectCollection: change == .discoveryScope)
+
+        await #expect(throws: AccountCredentialDeferral.staleAccount) {
+            _ = try await manager.getCredentials(for: account.id, expected: wrongScope)
+        }
+    }
+
+    @Test("CalDAV rejects cross-origin discovery before writing credentials",
+          arguments: UntrustedDiscoveryResource.allCases)
+    @MainActor
+    func genericAccountRejectsCrossOriginDiscovery(resource: UntrustedDiscoveryResource) async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid:8443/dav/"))
+        let home = try #require(URL(string: resource == .home ?
+            "https://example.invalid/home/" : "https://example.invalid:8443/home/"))
+        let principal = try #require(URL(string: resource == .principal ?
+            "https://other.invalid:8443/principal/" : "https://example.invalid:8443/principal/"))
+        let collection = try #require(URL(string: resource == .collection ?
+            "https://other.invalid:8443/home/tasks/" : "https://example.invalid:8443/home/tasks/"))
+        let discovery = CalDAVDiscoveryResult(principalURL: principal, calendarHomeURL: home,
+            calendars: .init(live: [], trashed: []),
+            collectionAddresses: [.init(rawHref: collection.absoluteString, requestURL: collection)])
+        await #expect(throws: DAVDiscoveryFailure.self) {
+            _ = try await manager.addCalDAVAccount(displayName: "Cloud", serverURL: endpoint,
+                username: "fixture", password: "secret", discovery: discovery)
+        }
+
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<ServerAccount>()) == 0)
+        #expect(keychain.itemCount == 0)
+    }
+
+    @Test("CalDAV password replacement requires the pinned identity")
+    @MainActor
+    func genericPasswordReplacementKeepsIdentity() async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+        let original = try genericDiscovery(home: "https://example.invalid/home/",
+                                            principal: "https://example.invalid/principal/")
+        let account = try await manager.addCalDAVAccount(displayName: "Original", serverURL: endpoint,
+            username: "fixture", password: "previous", discovery: original)
+        let expected = AccountCredentialScope(account)
+        let accountID = account.id
+        let changed = try genericDiscovery(home: "https://example.invalid/home/",
+                                           principal: "https://example.invalid/different/")
+        let list = TaskList(serverURL: "/home/tasks/", name: "Tasks", colorHex: "#007AFF")
+        list.account = account
+        let draft = TaskItem(title: "Pending draft")
+        draft.taskList = list
+        draft.isDirty = true
+        container.mainContext.insert(list)
+        container.mainContext.insert(draft)
+        try container.mainContext.save()
+        let taskID = draft.id
+
+        await #expect(throws: CalDAVAccountVerificationError.identityMismatch) {
+            _ = try await manager.updateCalDAVAccount(accountID: accountID, displayName: "Wrong",
+                password: "replacement", verifiedDiscovery: changed, expected: expected)
+        }
+        await #expect(throws: DAVDiscoveryFailure.self) {
+            _ = try await manager.updateCalDAVAccount(accountID: accountID, displayName: "Unverified",
+                password: "replacement", verifiedDiscovery: nil, expected: expected)
+        }
+        await #expect(throws: AccountCredentialDeferral.staleAccount) {
+            try await manager.updateNextcloudAccount(accountID: accountID, serverURL: "https://other.invalid",
+                                                     username: "other", password: "replacement")
+        }
+
+        #expect(try await manager.getCredentials(for: accountID, expected: expected)?.password == "previous")
+        #expect(try ModelContext(container).fetch(FetchDescriptor<ServerAccount>()).first?.displayName == "Original")
+
+        _ = try await manager.updateCalDAVAccount(accountID: accountID, displayName: "Renamed", expected: expected)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<ServerAccount>()).first?.displayName == "Renamed")
+        #expect(try await manager.getCredentials(for: accountID, expected: expected)?.password == "previous")
+
+        _ = try await manager.updateCalDAVAccount(accountID: accountID, password: "replacement",
+            verifiedDiscovery: original, expected: expected)
+        #expect(try await manager.getCredentials(for: accountID, expected: expected)?.password == "replacement")
+        let fresh = ModelContext(container)
+        #expect(try fresh.fetch(FetchDescriptor<ServerAccount>()).first?.displayName == "Renamed")
+        let savedDraft = try #require(fresh.fetch(FetchDescriptor<TaskItem>()).first { $0.id == taskID })
+        #expect(savedDraft.isDirty)
+        #expect(savedDraft.taskList?.account?.id == accountID)
+    }
+
+    @Test("CalDAV password replacement cannot expand a direct collection into a calendar home")
+    @MainActor
+    func genericPasswordReplacementKeepsDirectCollectionScope() async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/home/tasks/"))
+        let direct = try genericDiscovery(home: "https://example.invalid/home/tasks/",
+            principal: "https://example.invalid/principal/", isDirectCollection: true)
+        let expanded = try genericDiscovery(home: "https://example.invalid/home/",
+            principal: "https://example.invalid/principal/")
+        let account = try await manager.addCalDAVAccount(displayName: "Tasks", serverURL: endpoint,
+            username: "fixture", password: "previous", discovery: direct)
+        let scope = AccountCredentialScope(account)
+        #expect(scope.calDAVIsDirectCollection == true)
+
+        await #expect(throws: CalDAVAccountVerificationError.identityMismatch) {
+            _ = try await manager.updateCalDAVAccount(accountID: scope.id, password: "replacement",
+                verifiedDiscovery: expanded, expected: scope)
+        }
+
+        #expect(try await manager.getCredentials(for: scope.id, expected: scope)?.password == "previous")
+        _ = try await manager.updateCalDAVAccount(accountID: scope.id, password: "replacement",
+            verifiedDiscovery: direct, expected: scope)
+        #expect(try await manager.getCredentials(for: scope.id, expected: scope)?.password == "replacement")
+    }
+
+    @Test("Failed CalDAV password writes preserve the committed display name and credential",
+          arguments: [false, true])
+    @MainActor
+    func failedGenericPasswordReplacement(failDatabase: Bool) async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: context, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+        let discovery = try genericDiscovery(home: "https://example.invalid/home/")
+        let account = try await manager.addCalDAVAccount(displayName: "Original", serverURL: endpoint,
+            username: "fixture", password: "previous", discovery: discovery)
+        let scope = AccountCredentialScope(account)
+        let editor = AccountManager(modelContext: context, keychainManager: keychain.manager, saveAccount: {
+            if failDatabase { throw InjectedFailure.database }
+            try $0.save()
+        })
+        if !failDatabase { keychain.rejectWrites(of: "replacement") }
+        await #expect(throws: (any Error).self) {
+            _ = try await editor.updateCalDAVAccount(accountID: scope.id, displayName: "Failed",
+                password: "replacement", verifiedDiscovery: discovery, expected: scope)
+        }
+
+        try saveUnrelatedDraft(in: context)
+        #expect(try await manager.getCredentials(for: scope.id, expected: scope)?.password == "previous")
+        #expect(try ModelContext(container).fetch(FetchDescriptor<ServerAccount>()).first?.displayName == "Original")
+    }
+
+    @Test("CalDAV reauthentication defers while the previous credential read is in progress")
+    @MainActor
+    func genericReauthenticationDefersWhileReading() async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+        let discovery = try genericDiscovery(home: "https://example.invalid/home/")
+        let account = try await manager.addCalDAVAccount(displayName: "Original", serverURL: endpoint,
+            username: "fixture", password: "previous", discovery: discovery)
+        let expected = AccountCredentialScope(account)
+        let readGate = AccountWriteGate()
+        keychain.beforeRead(expected.id, action: readGate.pause)
+        let read = Task { try await manager.getCredentials(for: expected.id, expected: expected) }
+        await readGate.waitUntilPaused()
+
+        await #expect(throws: AccountCredentialDeferral.busy) {
+            _ = try await manager.updateCalDAVAccount(accountID: expected.id, displayName: "Renamed",
+                password: "replacement", verifiedDiscovery: discovery, expected: expected)
+        }
+        readGate.resume()
+        #expect(try await read.value?.password == "previous")
+
+        _ = try await manager.updateCalDAVAccount(accountID: expected.id, displayName: "Renamed",
+            password: "replacement", verifiedDiscovery: discovery, expected: expected)
+        #expect(try await manager.getCredentials(for: expected.id, expected: expected)?.password == "replacement")
+    }
+
+    @Test("Vault names can still be updated in the existing Edit Account flow")
+    @MainActor
+    func existingEditAPIStillRenamesVault() async throws {
+        let container = try makeContainer()
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain.manager)
+        let vault = try manager.createVaultAccount(displayName: "Original")
+        try await manager.updateNextcloudAccount(accountID: vault.id, displayName: "Renamed")
+
+        #expect(try ModelContext(container).fetch(FetchDescriptor<ServerAccount>()).first?.displayName == "Renamed")
+        #expect(keychain.itemCount == 0)
+    }
+
+    private func genericDiscovery(
+        home: String, principal: String? = nil, isDirectCollection: Bool = false
+    ) throws -> CalDAVDiscoveryResult {
+        .init(principalURL: try principal.map { try #require(URL(string: $0)) },
+              calendarHomeURL: try #require(URL(string: home)),
+              calendars: .init(live: [], trashed: []), collectionAddresses: [],
+              isDirectCollection: isDirectCollection)
+    }
 
     @Test("A failed account save cannot be committed by a later draft save", arguments: NewAccountKind.allCases)
     @MainActor
@@ -37,6 +282,11 @@ struct AccountManagerTests {
                 _ = try await manager.addNextcloudAccountViaLoginFlow(
                     serverURL: "https://example.invalid/remote.php/dav/",
                     loginName: "fixture", appPassword: "fixture")
+            case .caldav:
+                let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+                _ = try await manager.addCalDAVAccount(
+                    displayName: "Cloud", serverURL: endpoint, username: "fixture", password: "fixture",
+                    discovery: genericDiscovery(home: "https://example.invalid/home/"))
             }
         }
 
@@ -556,13 +806,12 @@ struct AccountManagerTests {
         #expect(try ModelContext(context.container).fetchCount(FetchDescriptor<TaskItem>()) == 1)
     }
 
-    private func makeContainer() throws -> ModelContainer {
-        let config = ModelConfiguration(isStoredInMemoryOnly: true)
-        return try ModelContainer(
-            for: TaskItem.self, TaskList.self, JournalEntry.self,
-                 Tag.self, ServerAccount.self, SyncMetadata.self,
-            configurations: config
-        )
+    private func makeContainer(storeURL: URL? = nil) throws -> ModelContainer {
+        let schema = Schema([TaskItem.self, TaskList.self, JournalEntry.self,
+                             Tag.self, ServerAccount.self, SyncMetadata.self])
+        let configuration = storeURL.map { ModelConfiguration(schema: schema, url: $0, cloudKitDatabase: .none) }
+            ?? ModelConfiguration(isStoredInMemoryOnly: true)
+        return try ModelContainer(for: schema, configurations: configuration)
     }
 
     @Test("Explicit DAV seed survives account updates and is removed with the account")

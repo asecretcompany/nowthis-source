@@ -33,7 +33,7 @@ enum TaskPhotoAccessMaintenance {
     @MainActor
     static func revoke(scope: TaskPhotoOwnership.Scope, container: ModelContainer,
                        cache: TaskPhotoCache = TaskPhotoOriginals.cache) async throws -> SyncChange {
-        let (change, purged): (SyncChange, [String]) = try BackgroundRunBudget.protectingCurrent {
+        let (change, purged): (SyncChange, [String]) = try SyncStoreWriteAdmission.protecting {
             let context = ModelContext(container); context.autosaveEnabled = false
             let list = try scope.requireList(in: context)
             let listID = scope.listID
@@ -59,10 +59,10 @@ enum TaskPhotoAccessMaintenance {
 
     @MainActor
     static func restore(scope: TaskPhotoOwnership.Scope, container: ModelContainer) throws -> SyncChange? {
-        try BackgroundRunBudget.protectingCurrent {
-            let context = ModelContext(container); context.autosaveEnabled = false
-            let list = try scope.requireList(in: context)
-            guard list.photoAccessRevoked == true else { return nil }
+        let context = ModelContext(container); context.autosaveEnabled = false
+        let list = try BackgroundRunBudget.protectingCurrent { try scope.requireList(in: context) }
+        guard list.photoAccessRevoked == true else { return nil }
+        return try SyncStoreWriteAdmission.protecting {
             list.photoAccessRevoked = false; list.syncCTag = nil; list.lastFullPullDate = nil
             try SyncImportCheckpoint.removeList(accountID: scope.accountID, listID: scope.listID, in: context)
             try context.save()

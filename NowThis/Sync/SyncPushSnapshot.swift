@@ -32,7 +32,6 @@ struct SyncPushSnapshot: Sendable {
             sourceProof = requiringProof ? try SyncResourceState.sourceProof(task, requireCurrent: !existingTarget, in: context) : nil
         } else { resourceProof = nil; sourceProof = nil }
         opaqueState = try Self.state(for: task)
-        acceptedOpaqueState = ICalendarSerializer.emittedOpaqueState(opaqueState, alarmTriggerSeconds: task.reminderOffset)
         photoScope = scope
         taskID = task.id; uid = task.uid; listID = task.taskList?.id ?? ""
         accountID = task.taskList?.account?.id
@@ -41,6 +40,12 @@ struct SyncPushSnapshot: Sendable {
         etag = task.etag; modifiedAt = task.lastModifiedDate
         self.stamp = stamp
         payload = try Self.serialize(task, stamp: stamp, opaqueState: opaqueState)
+        var accepted = ICalendarSerializer.emittedOpaqueState(opaqueState, alarmTriggerSeconds: task.reminderOffset)
+        guard let emitted = try ICalendarParser.parseSingleVTODO(from: payload) else { throw VTODOOpaqueState.StateError.malformed }
+        let emittedState = try VTODOOpaqueState(emitted)
+        accepted.dateBaseline = emittedState.dateBaseline
+        accepted.parameterizedTextLines = emittedState.parameterizedTextLines
+        acceptedOpaqueState = accepted
     }
 
     func stillMatches(_ task: TaskItem) throws -> Bool {
@@ -60,6 +65,18 @@ struct SyncPushSnapshot: Sendable {
 
     static func serialize(_ task: TaskItem, stamp: Date, opaqueState: VTODOOpaqueState? = nil) throws -> String {
         let opaqueState = try opaqueState ?? state(for: task)
+        let opaqueAttachments: [String]
+        if task.taskList?.account?.mode.supportsNextcloudServices == true {
+            // A generic CalDAV copy can carry an opaque Nextcloud file reference.
+            // Keep its preview without claiming ownership of those IDs on this server.
+            opaqueAttachments = task.opaqueAttachments.map { line in
+                guard let photo = try? TaskPhotoAttachment.decode(line),
+                      photo.referencesNextcloudOriginal else { return line }
+                return TaskPhotoAttachment(id: photo.id, previewData: photo.previewData).contentLine ?? line
+            }
+        } else {
+            opaqueAttachments = task.opaqueAttachments
+        }
         return ICalendarSerializer.serialize(
             uid: task.uid,
             summary: task.title,
@@ -85,9 +102,90 @@ struct SyncPushSnapshot: Sendable {
             manualSortOrder: task.effectiveSortOrder,
             dtStamp: stamp,
             photos: task.photoAttachments,
-            opaqueAttachments: task.opaqueAttachments,
+            opaqueAttachments: opaqueAttachments,
             opaqueState: opaqueState
         )
+    }
+}
+
+/// A 413/415 rejects a particular representation. Scope the retry budget to the
+/// actual edit and the observed server revision. Store only a digest and timings.
+private struct TaskPutRejection: Codable {
+    let digest: String
+    let status: Int
+    let backoff: SyncResourceState.ReadBackoff
+    var retryDeadline: Date? = nil
+
+    static func check(_ snapshot: SyncPushSnapshot, now: Date, container: ModelContainer) throws {
+        let context = ModelContext(container)
+        guard let rejection = try row(snapshot.taskID, in: context).flatMap(decode),
+              try digest(snapshot, in: context) == rejection.digest else { return }
+        if let deadline = rejection.retryDeadline, deadline > now {
+            throw RetryDeferredError(deadline: deadline, httpStatusCode: rejection.status)
+        }
+        guard rejection.backoff.isWaiting(at: now) else { return }
+        SyncLog.current?.record(.putDeferred(previousHTTP: rejection.status))
+        if rejection.backoff.attempts >= SyncResourceState.ReadBackoff.maximumAttempts {
+            SyncLog.current?.record(.automaticRetryLimit)
+        }
+        throw CalDAVError.serverError(statusCode: rejection.status)
+    }
+
+    static func record(_ snapshot: SyncPushSnapshot, status: Int, now: Date, container: ModelContainer, retryDeadline: Date? = nil) throws {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        guard let digest = try digest(snapshot, in: context) else { return }
+        let key = VTODOOpaqueState.putRejectionKey(snapshot.taskID)
+        let entry = try row(snapshot.taskID, in: context) ?? SyncMetadata(id: key, collectionPath: "")
+        let previous = decode(entry)
+        let count = previous?.digest == digest ? previous?.backoff.attempts ?? 0 : 0
+        let rejection = Self(digest: digest, status: status, backoff: .init(attempts: SyncResourceState.ReadBackoff.nextAttempt(after: count), lastAttempt: now), retryDeadline: retryDeadline)
+        if entry.modelContext == nil { context.insert(entry) }
+        entry.syncToken = String(decoding: try JSONEncoder().encode(rejection), as: UTF8.self)
+        try SyncStoreWriteAdmission.protecting { try context.save() }
+    }
+
+    static func row(_ taskID: String, in context: ModelContext) throws -> SyncMetadata? {
+        let key = VTODOOpaqueState.putRejectionKey(taskID)
+        return try context.fetch(FetchDescriptor<SyncMetadata>(predicate: #Predicate { $0.id == key })).first
+    }
+
+    private static func decode(_ row: SyncMetadata) -> Self? {
+        guard let data = row.syncToken?.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    private static func digest(_ snapshot: SyncPushSnapshot, in context: ModelContext) throws -> String? {
+        let id = snapshot.taskID
+        guard let task = try context.fetch(FetchDescriptor<TaskItem>(predicate: #Predicate { $0.id == id })).first,
+              let scope = snapshot.photoScope, scope.matches(task.taskList), try snapshot.stillMatches(task) else { return nil }
+        // DTSTAMP reflects the attempt time. Compare serializations at the same
+        // instant so identical edits share a budget across launches.
+        let body = try SyncPushSnapshot.serialize(task, stamp: Date(timeIntervalSince1970: 0), opaqueState: snapshot.opaqueState)
+        let identity = try JSONEncoder().encode([scope.accountID, scope.listID, scope.serverBaseURL, scope.username,
+            snapshot.path, snapshot.etag ?? "", snapshot.resourceProof?.etag ?? "", SyncResourceState.fingerprint(body)])
+        return SyncResourceState.fingerprint(String(decoding: identity, as: UTF8.self))
+    }
+}
+
+extension SyncPushAcknowledgement {
+    static func send(_ snapshot: SyncPushSnapshot, with client: CalDAVClient, baseURL: String,
+                     credentials: CalDAVClient.Credentials, scope: TaskPhotoOwnership.Scope,
+                     now: @Sendable () -> Date, container: ModelContainer) async throws -> String? {
+        try Task.checkCancellation()
+        try TaskPutRejection.check(snapshot, now: now(), container: container)
+        do {
+            return try await client.putTask(baseURL: baseURL, taskPath: snapshot.path, icsData: snapshot.payload,
+                                            etag: snapshot.etag, credentials: credentials) {
+                try await validateWrite(snapshot, container: container, responseScope: scope)
+            }
+        } catch let error as RetryDeferredError where error.httpStatusCode == 413 && error.receivedResponse {
+            try TaskPutRejection.record(snapshot, status: 413, now: now(), container: container, retryDeadline: error.deadline)
+            throw error
+        } catch let CalDAVError.serverError(status) where status == 413 || status == 415 {
+            try TaskPutRejection.record(snapshot, status: status, now: now(), container: container)
+            throw CalDAVError.serverError(statusCode: status)
+        }
     }
 }
 
@@ -154,6 +252,7 @@ enum SyncPushAcknowledgement {
             || currentProof.flatMap({ current in snapshot.resourceProof.map { current.sameObservation(as: $0) } }) == true else { return }
         guard scope.matches(try main.fetch(FetchDescriptor<TaskList>(predicate: #Predicate { $0.id == listID })).first) else { return }
         let unchangedPayload = try stored.map { try snapshot.stillMatches($0) } ?? false
+        if unchangedPayload, let rejection = try TaskPutRejection.row(id, in: context) { context.delete(rejection) }
         let acceptedProof = try SyncResourceState(scope: scope,
             href: SyncResourceState.canonical(snapshot.path, scope: scope),
             etag: etag ?? "", shape: .singleTask, originalBody: nil,
@@ -179,7 +278,7 @@ enum SyncPushAcknowledgement {
             stored.remoteHref = snapshot.path
             stored.isDirty = unchanged ? false : true
             if unchanged { try TaskPhotoSyncStore.acknowledge(stored, in: context) }
-            try context.save()
+            try SyncStoreWriteAdmission.protecting { try context.save() }
         } else {
             // A PUT into the former list can succeed after a move or local delete. Persist
             // its cleanup through the existing tombstone path, without acknowledging a new destination.
@@ -202,7 +301,7 @@ enum SyncPushAcknowledgement {
                    captured?.uid == snapshot.uid, captured?.etag == snapshot.etag {
                     try acceptedProof.store(in: context, key: moveKey)
                 }
-                try context.save()
+                try SyncStoreWriteAdmission.protecting { try context.save() }
                 return // The durable move already carries this source cleanup.
             }
             let listID = snapshot.listID
@@ -243,7 +342,7 @@ enum SyncPushAcknowledgement {
                 }
                 cleanup.etag = etag
                 try acceptedProof.store(in: context, key: SyncResourceState.cleanupPrefix + cleanupID)
-                try context.save()
+                try SyncStoreWriteAdmission.protecting { try context.save() }
             } else {
                 let cleanup = TaskItem(uid: snapshot.uid, title: "")
                 cleanup.taskList = list; cleanup.remoteHref = snapshot.path; cleanup.etag = etag
@@ -255,7 +354,7 @@ enum SyncPushAcknowledgement {
                 try TaskPhotoSyncStore.apply(todo.photos, opaque: todo.opaqueAttachments, to: cleanup, in: context, scope: list)
                 try snapshot.acceptedOpaqueState.store(taskID: cleanup.id, in: context)
                 try acceptedProof.store(in: context, key: SyncResourceState.cleanupPrefix + cleanup.id)
-                try context.save()
+                try SyncStoreWriteAdmission.protecting { try context.save() }
             }
         }
     }
@@ -277,8 +376,17 @@ enum SyncPushAcknowledgement {
                   scope.matches(currentList) else { throw SyncResourceState.Hold.needsRevalidation }
             let key = try SyncResourceState.key(scope: scope, href: resource.href)
             guard !(main.insertedModelsArray + main.changedModelsArray + main.deletedModelsArray).contains(where: { ($0 as? SyncMetadata)?.id == key }) else { throw SyncResourceState.Hold.needsRevalidation }
+            if resource.shape == .malformed {
+                guard try SyncResourceState.canonical(resource.href, scope: scope) == snapshot.path,
+                      try SyncResourceState.read(key: key, in: observation) == snapshot.resourceProof else {
+                    throw SyncResourceState.Hold.needsRevalidation
+                }
+            }
             try SyncResourceState.observe(resource, scope: scope, in: observation)
-            try observation.save()
+            try SyncStoreWriteAdmission.protecting { try observation.save() }
+            if resource.shape == .malformed {
+                throw SyncFailure.TaskImportIssue(stage: .decoding, reason: .heldMalformedResource)
+            }
             guard resource.shape == .singleTask else { throw SyncResourceState.Hold.unsupported }
         }
         guard let current = try main.fetch(FetchDescriptor(predicate: predicate)).first,
@@ -309,6 +417,9 @@ enum SyncPushAcknowledgement {
             if todo.alarmBlocks.isEmpty {
                 merged.baselineReminderOffset = snapshot.opaqueState.baselineReminderOffset
             }
+            if let recoveredText = snapshot.opaqueState.parameterizedTextLines {
+                merged.parameterizedTextLines = (merged.parameterizedTextLines ?? [:]).merging(recoveredText) { remote, _ in remote }
+            }
             merged.destinationRepairPending = true
             mergedRepair = merged
             // The normal importer protects repair metadata. Permit this guarded rebase
@@ -336,7 +447,7 @@ enum SyncPushAcknowledgement {
         if let scope = snapshot.photoScope {
             try SyncResourceState.releaseBaseline(taskID: stored.id, scope: scope, href: resource.href, in: context)
         }
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return SyncChange(revision: 0, accountIDs: accounts, listIDs: [snapshot.listID],
             changedIDs: [id], deletedIDs: [], kind: .tasks)
     }
@@ -364,7 +475,7 @@ enum SyncPushAcknowledgement {
               try snapshot.stillMatches(stored), TaskMover.rollBackRefusedPut(stored, in: context) else { throw CalDAVError.forbidden }
         let lists = Set([snapshot.listID, stored.taskList?.id].compactMap { $0 })
         let accounts = Set([snapshot.accountID, stored.taskList?.account?.id].compactMap { $0 })
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return SyncChange(revision: 0, accountIDs: accounts, listIDs: lists,
             changedIDs: [id], deletedIDs: [], kind: .tasks)
     }
@@ -386,12 +497,21 @@ enum SyncPushAcknowledgement {
               expectedAccountID == nil || list.account?.id == expectedAccountID,
               try !hasRemainingDescendant(of: stored, in: context, main: main) else { return nil }
         let proof: SyncResourceState?
+        var observedETag: Data?
         if let href = stored.remoteHref, !href.isEmpty {
-            proof = try SyncResourceState.proof(list: list, href: href, etag: stored.etag, taskID: stored.id, uid: stored.uid, in: context)
+            guard let scope = TaskPhotoOwnership.Scope(list: list),
+                  let observation = try SyncResourceState.read(scope: scope, href: href, in: context) else {
+                throw SyncResourceState.Hold.needsRevalidation
+            }
+            proof = try observation.proof(for: stored.etag, taskID: stored.id, uid: stored.uid, in: context)
+            // A retained deletion ETag can outlive several observed server edits.
+            // Snapshot both revisions so a delayed conflict read cannot roll back a newer observation.
+            observedETag = Data(observation.etag.utf8)
         } else { proof = nil }
         if let proof { guard proof.scope.matches(current.taskList) else { throw SyncResourceState.Hold.needsRevalidation } }
         return SyncDeleteSnapshot(taskID: taskID, uid: stored.uid, listID: list.id, accountID: list.account?.id,
-            href: stored.remoteHref, etag: stored.etag, resourceProof: proof)
+            href: stored.remoteHref, etag: stored.etag, resourceProof: proof,
+            isUserDeletion: stored.isDirty, modifiedAt: stored.lastModifiedDate, observedETag: observedETag)
     }
 
     @MainActor
@@ -402,11 +522,69 @@ enum SyncPushAcknowledgement {
         }
     }
 
+    /// A rejected DELETE grants no authority to delete a later revision. Restore only
+    /// the still-pending user deletion for which this exact resource was fetched.
+    @MainActor
+    static func resolveDeletionConflict(_ snapshot: SyncDeleteSnapshot, resource: ParsedRemoteTask,
+                                        syncWindowMonths: Int, container: ModelContainer) throws -> SyncChange? {
+        let section = try SyncStoreWriteAdmission.begin()
+        defer { section?.end() }
+        try Task.checkCancellation()
+        guard try deletionSnapshot(taskID: snapshot.taskID, container: container,
+            expectedListID: snapshot.listID, expectedAccountID: snapshot.accountID) == snapshot else { return nil }
+        guard snapshot.isUserDeletion, let proof = snapshot.resourceProof,
+              try SyncResourceState.canonical(resource.href, scope: proof.scope) == proof.href,
+              let oldTag = CalendarStrongETag(storedTaskValue: proof.etag),
+              let newTag = CalendarStrongETag(storedTaskValue: resource.etag) else {
+            throw SyncResourceState.Hold.needsRevalidation
+        }
+        guard oldTag != newTag else { throw SyncFailure.DeletionRecoveryIssue.unchangedETag }
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        let list = try proof.scope.requireList(in: context)
+        let taskID = snapshot.taskID
+        guard let task = try context.fetch(FetchDescriptor<TaskItem>(predicate: #Predicate { $0.id == taskID })).first else { return nil }
+        try SyncResourceState.observe(resource, scope: proof.scope, in: context)
+        guard resource.shape == .singleTask, let todo = resource.todo, todo.uid == task.uid else {
+            // Retain incompatible observations so future writes respect the new resource shape or UID.
+            try context.save()
+            if resource.shape == .malformed { throw SyncFailure.DeletionRecoveryIssue.invalidTaskData }
+            if resource.shape == .singleTask, resource.todo != nil { throw SyncFailure.DeletionRecoveryIssue.changedTaskIdentity }
+            throw SyncFailure.DeletionRecoveryIssue.unsupportedResource
+        }
+        // Keep a subtree deletion pending as a unit when the surviving task's parent
+        // is also queued. Unhiding just this leaf would leave it under a hidden parent.
+        if let parentUID = todo.parentUID {
+            let listID = list.id
+            let deletedParent = #Predicate<TaskItem> { $0.taskList?.id == listID && $0.uid == parentUID && $0.isDeletedLocally }
+            guard try context.fetchCount(FetchDescriptor(predicate: deletedParent)) == 0 else {
+                throw SyncFailure.DeletionRecoveryIssue.parentDeletionPending
+            }
+        }
+        let importer = try SyncImportStore(context: context)
+        try importer.applyFields(todo, to: task, scope: list)
+        task.isDeletedLocally = false
+        task.isDirty = task.photos.contains { $0.pendingOperation != nil }
+        task.etag = resource.etag
+        task.remoteHref = resource.href
+        if task.parentTask?.uid != todo.parentUID {
+            task.parentTask = nil
+            let checkpointID = SyncImportCheckpoint.identity(accountID: proof.scope.accountID, listID: list.id,
+                baseURL: proof.scope.serverBaseURL, username: proof.scope.username, months: syncWindowMonths)
+            try SyncImportCheckpoint.markHierarchyPending(id: checkpointID, in: context)
+        }
+        try SyncResourceState.removeCapture(taskID: taskID, kind: .currentResource, in: context)
+        try SyncResourceState.releaseBaseline(taskID: taskID, scope: proof.scope, href: proof.href, in: context)
+        try context.save()
+        return SyncChange(revision: 0, accountIDs: [proof.scope.accountID], listIDs: [list.id],
+            changedIDs: [taskID], deletedIDs: [], kind: .tasks)
+    }
+
     @MainActor
     static func acknowledgeDeletion(_ snapshot: SyncDeleteSnapshot, container: ModelContainer,
                                     cleanupReads: TaskPhotoCleanupQueue.DeletionReads = .init(),
                                     save: (ModelContext) throws -> Void = { try $0.save() }) throws -> SyncChange? {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
+        let section = try SyncStoreWriteAdmission.begin()
         defer { section?.end() }
         try Task.checkCancellation()
         let id = snapshot.taskID
@@ -515,6 +693,10 @@ struct SyncDeleteSnapshot: Sendable, Equatable {
     let href: String?
     let etag: String?
     var resourceProof: SyncResourceState? = nil
+    // Move and late-upload cleanup rows also carry DELETEs, but were never marked dirty by markDeleted.
+    let isUserDeletion: Bool
+    let modifiedAt: Date?
+    let observedETag: Data?
 
     func matchesResource(_ task: TaskItem) -> Bool {
         task.id == taskID && task.uid == uid && task.taskList?.id == listID

@@ -281,7 +281,7 @@ struct BackgroundRequestDeadlineTests {
         #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
     }
 
-    @Test("Retry-After survives a response body rejected by the size limit", arguments: [429, 503], [false, true])
+    @Test("Retry-After survives a response body rejected by the size limit", arguments: [413, 429, 503], [false, true])
     @MainActor
     func serverHeadersSurviveBodySizeRejection(status: Int, declaredLength: Bool) async throws {
         let host = "oversized-wait-" + UUID().uuidString.lowercased() + ".invalid"
@@ -330,9 +330,9 @@ struct BackgroundRequestDeadlineTests {
         #expect(ScriptedDAVProtocol.requests(host: host).count == 4)
     }
 
-    @Test("Retry-After survives a stalled body interrupted by cutoff or cancellation", arguments: [false, true])
+    @Test("Retry-After survives a stalled body interrupted by cutoff or cancellation", arguments: [413, 503], [false, true])
     @MainActor
-    func serverHeadersSurviveInterruptedBody(cancelled: Bool) async throws {
+    func serverHeadersSurviveInterruptedBody(status: Int, cancelled: Bool) async throws {
         let host = "stalled-wait-" + UUID().uuidString.lowercased() + ".invalid"
         let baseURL = "https://" + host
         let container = try DAVSyncScenario.container()
@@ -342,7 +342,7 @@ struct BackgroundRequestDeadlineTests {
         let wall = Date()
         let receivedHeaders = ScriptedDAVProtocol.Gate()
         let observedHeaders = Mutex(false)
-        let responses = [.init(status: 503, body: String(repeating: "x", count: 2048),
+        let responses = [.init(status: status, body: String(repeating: "x", count: 2048),
                                headers: ["Retry-After": "120", "Content-Length": "2048", "Content-Type": "text/plain"], bodyGate: body)]
             + DAVSyncScenario.discovery(paths: [])
         let engine = SyncEngine(calDAVClient: CalDAVClient(configuration:

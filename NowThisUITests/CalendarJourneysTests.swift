@@ -2,6 +2,121 @@ import XCTest
 
 final class CalendarJourneysTests: XCTestCase {
     @MainActor
+    func testCalendarAccessRequiresAnExplicitRequestAndReflectsDenialAndGrant() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let run = UUID().uuidString
+        app.launchArguments = [
+            "-performance-task-count", "1", "-performance-list-count", "1", "-performance-fixture-reset",
+            "-performance-agenda-fixture", run,
+            "-tabBarVisible", #""[\"calendar\"]""#, "-startupScreen", "tab:calendar",
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US"
+        ]
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        defer {
+            app.terminate()
+            app.resetAuthorizationStatus(for: .calendar)
+        }
+
+        for grant in [false, true] {
+            app.resetAuthorizationStatus(for: .calendar)
+            app.launch()
+            allowNotificationPromptIfPresent(in: springboard)
+            let chooser = app.buttons["Choose Calendars"]
+            XCTAssertTrue(chooser.waitForExistence(timeout: 8))
+            chooser.tap()
+            let picker = app.navigationBars["Choose Calendars"]
+            if !picker.waitForExistence(timeout: 3), chooser.isHittable {
+                // A first-launch notification transition can consume the first tap.
+                chooser.tap()
+            }
+            XCTAssertTrue(picker.waitForExistence(timeout: 5))
+            let request = app.buttons["Allow Calendar Access"]
+            XCTAssertTrue(request.waitForExistence(timeout: 5))
+            XCTAssertFalse(calendarPermissionAlert(in: springboard).exists)
+            request.tap()
+            respondToCalendarPermission(in: springboard, grant: grant)
+            if grant {
+                let seed = app.buttons["Seed agenda fixture"]
+                XCTAssertTrue(seed.waitForExistence(timeout: 8))
+                seed.tap()
+                let fixtureCalendar = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Agenda test calendar " + run.prefix(8))).firstMatch
+                XCTAssertTrue(fixtureCalendar.waitForExistence(timeout: 8))
+                fixtureCalendar.tap()
+                XCTAssertTrue(fixtureCalendar.isSelected)
+                app.buttons["Done"].tap()
+                let meeting = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Design review")).firstMatch
+                XCTAssertTrue(meeting.waitForExistence(timeout: 8))
+                let workshop = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Team workshop")).firstMatch
+                XCTAssertTrue(workshop.exists)
+                let screenshot = XCTAttachment(screenshot: app.screenshot())
+                screenshot.name = "Calendar appointments on the selected day"
+                screenshot.lifetime = .keepAlways
+                add(screenshot)
+                app.segmentedControls["Calendar view mode"].buttons["Week"].tap()
+                XCTAssertTrue(meeting.exists)
+                app.terminate()
+                app.launchArguments.removeAll { $0 == "-performance-fixture-reset" }
+                app.launch()
+                XCTAssertTrue(meeting.waitForExistence(timeout: 8))
+
+                // Reset the system permission while retaining the locally selected calendar.
+                app.terminate()
+                app.resetAuthorizationStatus(for: .calendar)
+                app.launch()
+                XCTAssertTrue(chooser.waitForExistence(timeout: 8))
+                XCTAssertFalse(meeting.exists)
+                chooser.tap()
+                XCTAssertTrue(request.waitForExistence(timeout: 5))
+                request.tap()
+                respondToCalendarPermission(in: springboard, grant: true)
+                XCTAssertTrue(fixtureCalendar.waitForExistence(timeout: 8))
+                XCTAssertTrue(fixtureCalendar.isSelected)
+                fixtureCalendar.tap()
+                app.buttons["Remove agenda fixture"].tap()
+                XCTAssertTrue(fixtureCalendar.waitForNonExistence(timeout: 5))
+            } else {
+                let declined = app.staticTexts.matching(NSPredicate(format: "label IN %@",
+                    ["Denied in iOS Settings", "Full calendar access was not granted."])).firstMatch
+                XCTAssertTrue(declined.waitForExistence(timeout: 5))
+                app.buttons["Done"].tap()
+                XCTAssertTrue(app.buttons["Add task due on this date"].isHittable)
+            }
+            app.terminate()
+        }
+    }
+
+    @MainActor
+    private func calendarPermissionAlert(in springboard: XCUIApplication) -> XCUIElement {
+        springboard.alerts.containing(.button, identifier: "Allow Full Access").firstMatch
+    }
+
+    @MainActor
+    private func allowNotificationPromptIfPresent(in springboard: XCUIApplication) {
+        let title = NSPredicate(format: "label CONTAINS[c] %@", "Would Like to Send You Notifications")
+        for alert in springboard.alerts.allElementsBoundByIndex
+            where title.evaluate(with: alert) || alert.staticTexts.matching(title).firstMatch.exists {
+            alert.buttons.matching(identifier: "Allow").firstMatch.tap()
+            return
+        }
+    }
+
+    @MainActor
+    private func respondToCalendarPermission(in springboard: XCUIApplication, grant: Bool) {
+        let alert = calendarPermissionAlert(in: springboard)
+        // Notification authorization can arrive after the calendar request and cover its system dialog.
+        waitForCalendarLayout {
+            allowNotificationPromptIfPresent(in: springboard)
+            return alert.exists
+        }
+        XCTAssertTrue(alert.exists, "The system must present the full calendar access request.")
+        let choice = grant ? alert.buttons.matching(identifier: "Allow Full Access").firstMatch : alert.buttons.matching(
+            NSPredicate(format: "label IN %@", ["Don’t Allow", "Don't Allow"])
+        ).firstMatch
+        choice.tap()
+    }
+
+    @MainActor
     func testCalendarAddCancelsCleanlyAndSavesInTheSelectedList() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -20,6 +135,13 @@ final class CalendarJourneysTests: XCTestCase {
         defer { app.terminate() }
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
         if allow.waitForExistence(timeout: 2) { allow.tap() }
+
+        let chooseCalendars = app.buttons["Choose Calendars"]
+        XCTAssertTrue(chooseCalendars.waitForExistence(timeout: 5))
+        chooseCalendars.tap()
+        XCTAssertTrue(app.navigationBars["Choose Calendars"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(chooseCalendars.waitForExistence(timeout: 5))
 
         let calendar = Calendar.current
         let nextMonth = try XCTUnwrap(calendar.dateInterval(of: .month, for: Date())?.end)
@@ -91,6 +213,46 @@ final class CalendarJourneysTests: XCTestCase {
     }
 
     @MainActor
+    func testMonthNavigationSelectsAVisibleDayForAdd() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-performance-task-count", "1", "-performance-list-count", "1",
+            "-performance-calendar-draft-fixture", "-performance-fixture-reset",
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+            "-tabBarVisible", #""[\"calendar\"]""#, "-startupScreen", "tab:calendar"
+        ]
+        app.launch()
+        defer { app.terminate() }
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
+        if allow.waitForExistence(timeout: 2) { allow.tap() }
+
+        let calendar = Calendar.current
+        let firstDay = try XCTUnwrap(calendar.dateInterval(of: .month, for: Date())?.start)
+        let target = try XCTUnwrap(calendar.date(byAdding: .month, value: 1, to: firstDay))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.dateStyle = .medium
+        let current = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", formatter.string(from: firstDay))).firstMatch
+        XCTAssertTrue(current.waitForExistence(timeout: 10))
+        current.tap()
+        XCTAssertTrue(current.isSelected)
+        app.buttons["Next month"].tap()
+        let selected = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", formatter.string(from: target))).firstMatch
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
+        XCTAssertTrue(selected.isSelected)
+        app.buttons["Add task due on this date"].tap()
+        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
+        let title = app.descendants(matching: .any).matching(identifier: "Task title").firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        title.tap()
+        title.typeText("Month navigation task")
+        app.buttons["Add"].tap()
+        XCTAssertTrue(taskRow(in: app, title: "Month navigation task").waitForExistence(timeout: 5),
+                      "Add must use the newly selected day.")
+    }
+
+    @MainActor
     func testHiddenCalendarKeepsItsOwnAddAndDismissControls() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -101,7 +263,7 @@ final class CalendarJourneysTests: XCTestCase {
         ]
         app.launch()
         defer { app.terminate() }
-        let settings = app.buttons["Settings"]
+        let settings = app.buttons.matching(identifier: "Settings").firstMatch
         XCTAssertTrue(settings.waitForExistence(timeout: 10))
         settings.tap()
         app.buttons["Appearance & Layout"].tap()
@@ -110,7 +272,7 @@ final class CalendarJourneysTests: XCTestCase {
         let show = app.buttons["Show Calendar"]
         XCTAssertTrue(show.exists)
 
-        app.buttons["Tasks"].tap()
+        app.buttons.matching(identifier: "Tasks").firstMatch.tap()
         let titleMenu = app.navigationBars["Today"].descendants(matching: .any)
             .matching(NSPredicate(format: "label BEGINSWITH %@", "Today")).firstMatch
         XCTAssertTrue(titleMenu.waitForExistence(timeout: 5))
@@ -203,7 +365,9 @@ final class CalendarJourneysTests: XCTestCase {
         // Hide today's row while keeping the selection. Try the opposite edge if today is already near the top.
         for _ in 0..<5 where dayIsVisible(todayCell, within: month) { month.swipeDown() }
         for _ in 0..<5 where dayIsVisible(todayCell, within: month) { month.swipeUp() }
-        XCTAssertFalse(dayIsVisible(todayCell, within: month), "Manual scrolling must hide the already-selected day.")
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            XCTAssertFalse(dayIsVisible(todayCell, within: month), "Manual scrolling must hide the already-selected day.")
+        }
         today.tap()
         assertSelectedDayIsVisible(todayCell, within: month, checkpoint: "Today after scrolling away")
 

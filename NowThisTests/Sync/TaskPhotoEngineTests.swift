@@ -9,6 +9,25 @@ struct TaskPhotoEngineTests {
     private let localPhotoID = "AD2E616C-55C0-4F7C-A3C4-32AD464EC9E4"
     private let remotePhotoID = "BD2E616C-55C0-4F7C-A3C4-32AD464EC9E4"
 
+    @Test("A generic attachment keeps its original reference on CalDAV and only its preview on Nextcloud")
+    func genericAttachmentDoesNotClaimNextcloudFileOwnership() throws {
+        let (container, account, _, task) = try fixture()
+        defer { withExtendedLifetime(container) {} }
+        let original = TaskPhotoAttachment(id: remotePhotoID, previewData: TaskPhotoJPEGFixture.data,
+            originalFileID: "71", folderFileID: "9", originalRequested: true)
+        task.opaqueAttachments = [try #require(original.contentLine), "ATTACH:https://example.org/notes"]
+        account.mode = .caldav
+        let genericPayload = try SyncPushSnapshot.serialize(task, stamp: Date(), opaqueState: .empty)
+        let generic = try #require(try ICalendarParser.parseSingleVTODO(from: genericPayload))
+        #expect(generic.photos == [original])
+
+        account.mode = .nextcloud
+        let nextcloudPayload = try SyncPushSnapshot.serialize(task, stamp: Date(), opaqueState: .empty)
+        let nextcloud = try #require(try ICalendarParser.parseSingleVTODO(from: nextcloudPayload))
+        #expect(nextcloud.photos == [TaskPhotoAttachment(id: remotePhotoID, previewData: original.previewData)])
+        #expect(nextcloud.opaqueAttachments == ["ATTACH:https://example.org/notes"])
+    }
+
     private func fixture(host: String = "unused.invalid") throws -> (ModelContainer, ServerAccount, TaskList, TaskItem) {
         let container = try ModelContainer(for: Schema(SchemaV2.models),
             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
@@ -195,6 +214,24 @@ struct TaskPhotoEngineTests {
         #expect(stored.title == "Remote title"); #expect(!stored.isDirty)
         #expect(outcome.status == .completed)
     }
+    @Test("Malformed conflict refetch retains the edit, records its revision and directs the user to the log")
+    func heldConflictRefetch() async throws {
+        let (container, account, list, local) = try fixture()
+        let (outcome, requests) = try await run(container, account: account, responses: [
+            .init(status: 412, body: ""),
+            .init(status: 200, body: "BEGIN:VCALENDAR\nBEGIN:VTODO\nSUMMARY:Missing UID\nEND:VTODO\nEND:VCALENDAR",
+                  headers: ["ETag": "\"bad-2\""])])
+        #expect(requests.filter { $0.method == "PUT" }.count == 1)
+        let context = ModelContext(container)
+        let stored = try #require(try context.fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(stored.title == "Local edit")
+        #expect(stored.isDirty)
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let proof = try SyncResourceState.read(scope: scope, href: try #require(local.remoteHref), in: context)
+        #expect(proof?.shape == .malformed)
+        #expect(proof?.etag == "bad-2")
+        #expect(outcome.failures.contains { $0.diagnosticReason?.code == "held-malformed-resource" })
+    }
     @Test("Missing discovery list revokes photos only after definitive collection denial", arguments: [403, 404, 500, 207], [false, true])
     func missingListRequiresCollectionProbe(status: Int, background: Bool) async throws {
         let host = "photo-access-" + UUID().uuidString.lowercased() + ".invalid"
@@ -240,7 +277,9 @@ struct TaskPhotoEngineTests {
         list.photoAccessRevoked = true; task.isDirty = false
         try container.mainContext.save()
         let (outcome, requests) = try await run(container, account: account, responses: [
-            .init(body: DAVSyncScenario.manifest(count: 0))])
+            .init(body: DAVSyncScenario.manifest(count: 0)),
+            .init(body: DAVSyncScenario.multistatus(DAVSyncScenario.prop("/one/photo-task.ics", "<d:getetag>old</d:getetag>")))
+        ])
         #expect(requests.contains { $0.method == "REPORT" && $0.path == "/one" })
         let stored = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first)
         #expect(stored.photoAccessRevoked != true)

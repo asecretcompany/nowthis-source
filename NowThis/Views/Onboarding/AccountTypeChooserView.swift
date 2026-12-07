@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// Presents the user with two account mode options: Vault (local) or Nextcloud (synced).
+/// Presents the available account modes during onboarding or Settings account creation.
 ///
 /// Each option is displayed as a prominent card with an icon, title, and description.
 /// Vault Mode creates a local account immediately; Nextcloud navigates to the
@@ -9,23 +9,35 @@ import SwiftData
 struct AccountTypeChooserView: View {
 
     @Environment(\.modelContext) private var modelContext
+    let showsVaultOption: Bool
     @State private var vaultCreated = false
     @State private var showNextcloudSetup = false
+    @State private var showCalDAVSetup = false
     @State private var cardsAppeared = false
+
+    init(showsVaultOption: Bool = true) {
+        self.showsVaultOption = showsVaultOption
+    }
 
     var body: some View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 24) {
-                    HeaderSection()
+                    HeaderSection(showsVaultOption: showsVaultOption)
 
                     VStack(spacing: 16) {
-                        VaultCard(appeared: cardsAppeared) {
-                            createVaultAccount()
+                        if showsVaultOption {
+                            VaultCard(appeared: cardsAppeared) {
+                                createVaultAccount()
+                            }
                         }
 
                         NextcloudCard(appeared: cardsAppeared) {
                             showNextcloudSetup = true
+                        }
+
+                        CalDAVCard(appeared: cardsAppeared) {
+                            showCalDAVSetup = true
                         }
                     }
                     .padding(.horizontal, 20)
@@ -42,6 +54,9 @@ struct AccountTypeChooserView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: $showNextcloudSetup) {
             AccountSetupView()
+        }
+        .navigationDestination(isPresented: $showCalDAVSetup) {
+            CalDAVAccountSetupView()
         }
         .onAppear {
             withAnimation(.easeOut(duration: 0.5).delay(0.2)) {
@@ -64,6 +79,8 @@ struct AccountTypeChooserView: View {
 // MARK: - Sub-views
 
 private struct HeaderSection: View {
+    let showsVaultOption: Bool
+
     var body: some View {
         VStack(spacing: 8) {
             Text("How would you like to use NowThis?")
@@ -71,7 +88,9 @@ private struct HeaderSection: View {
                 .fontWeight(.semibold)
                 .multilineTextAlignment(.center)
 
-            Text("You can add a Nextcloud account later in Settings.")
+            Text(showsVaultOption
+                ? "You can add an online account later in Settings."
+                : "Choose an account type to add.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -174,6 +193,49 @@ private struct NextcloudCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Nextcloud. Sync your tasks across devices with your Nextcloud server.")
         .accessibilityAddTraits(.isButton)
+    }
+}
+
+private struct CalDAVCard: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let appeared: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+                : AnyLayout(HStackLayout(spacing: 16))
+            layout {
+                IconBadge(systemName: "server.rack", gradient: [.teal, .green])
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Radicale / CalDAV")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("Sync tasks with a Radicale or other CalDAV server using a password or app password.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+            .glassCard(cornerRadius: 16)
+            .contentShape(.interaction, RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .opacity(appeared ? 1 : 0)
+        .offset(y: appeared ? 0 : 20)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Radicale / CalDAV. Sync tasks with a server using a password or app password.")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("accountChoice.caldav")
     }
 }
 

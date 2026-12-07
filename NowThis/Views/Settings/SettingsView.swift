@@ -1,5 +1,7 @@
 import SwiftUI
 import SwiftData
+import UIKit
+import UniformTypeIdentifiers
 
 /// Application settings view.
 ///
@@ -19,6 +21,7 @@ struct SettingsView: View {
             Form {
                 Section {
                     pageLink("Tasks", systemImage: "checklist") {
+                        NavigationLink("Manage Quick Actions") { PersonalQuickActionsView() }
                         TaskBehaviorSection()
                         TaskPhotoSettingsSection()
                     }
@@ -26,6 +29,7 @@ struct SettingsView: View {
 
                     pageLink("Appearance & Layout", systemImage: "paintbrush") {
                         AppearanceSection()
+                        TaskRowDensitySection()
                         TabBarLayoutSection()
                         SidebarLayoutSection()
                     }
@@ -165,6 +169,7 @@ struct AccountRowData: Equatable, Identifiable {
     let displayName: String
     let serverBaseURL: String
     let isVault: Bool
+    let isCalDAV: Bool
 
     /// Builds a snapshot from a live account, or `nil` once its backing row is gone.
     init?(account: ServerAccount) {
@@ -173,6 +178,7 @@ struct AccountRowData: Equatable, Identifiable {
         self.displayName = account.displayName
         self.serverBaseURL = account.serverBaseURL
         self.isVault = account.mode == .vault
+        self.isCalDAV = account.mode == .caldav
     }
 }
 
@@ -212,7 +218,7 @@ private struct AccountsSection: View {
             }
 
             NavigationLink {
-                AccountSetupView()
+                AccountTypeChooserView(showsVaultOption: !accounts.compactMap(AccountRowData.init(account:)).contains(where: \.isVault))
             } label: {
                 Label("Add Account", systemImage: "plus.circle")
             }
@@ -225,7 +231,7 @@ private struct AccountRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "cloud.fill")
+            Image(systemName: data.isCalDAV ? "server.rack" : "cloud.fill")
                 .foregroundStyle(.blue)
                 .frame(width: 28)
 
@@ -238,7 +244,9 @@ private struct AccountRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(data.displayName), Nextcloud server \(data.serverBaseURL)")
+        .accessibilityLabel(data.isCalDAV
+            ? "\(data.displayName), CalDAV server \(data.serverBaseURL)"
+            : "\(data.displayName), Nextcloud server \(data.serverBaseURL)")
     }
 }
 
@@ -275,7 +283,7 @@ private struct SyncSection: View {
         Section {
             Button {
                 Task {
-                    await syncScheduler.syncNow(modelContext: modelContext)
+                    await syncScheduler.syncNow(modelContext: modelContext, userInitiated: true)
                 }
             } label: {
                 HStack {
@@ -317,7 +325,7 @@ private struct SyncSection: View {
                 .accessibilityElement(children: .combine)
             }
 
-            if let error = syncScheduler.lastError {
+            if let error = syncScheduler.lastError ?? syncScheduler.lastSyncFailure?.message {
                 Label {
                     Text(error)
                         .font(.caption)
@@ -326,14 +334,14 @@ private struct SyncSection: View {
                 }
                 .foregroundStyle(.red)
                 .accessibilityLabel(Text("Sync error: \(error)"))
-                if let stage = syncScheduler.lastSyncFailure?.discoveryStage {
-                    LabeledContent("Sync phase", value: stage.displayName)
+                if let stage = syncScheduler.lastSyncFailure?.phaseDisplayName {
+                    LabeledContent("Sync phase", value: stage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityElement(children: .combine)
                 }
-                if let method = syncScheduler.lastSyncFailure?.requestMethod {
-                    LabeledContent("Request method", value: method.rawValue)
+                if let method = syncScheduler.lastSyncFailure?.diagnosticRequestMethod {
+                    LabeledContent("Request method", value: method)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityElement(children: .combine)
@@ -352,6 +360,12 @@ private struct SyncSection: View {
                     .foregroundStyle(.secondary)
                     .accessibilityElement(children: .combine)
                 }
+                if let failure = syncScheduler.lastSyncFailure {
+                    ShareLink(item: failure.supportReport()) {
+                        Label("Share Sync Diagnostics", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityIdentifier("settings.sync.shareDiagnostics")
+                }
             }
         } header: {
             Text("Sync")
@@ -361,6 +375,75 @@ private struct SyncSection: View {
                     localized: "settings.sync.window.footer",
                     defaultValue: "Only completed tasks from the last \(syncWindowMonths) months will be synced. Active tasks are always synced.",
                     comment: "Footer under the sync settings explaining that the sync window limits how far back completed tasks are fetched. The placeholder is a whole number of months."))
+            }
+        }
+        Section {
+            Toggle("Record Sync Log", isOn: $syncScheduler.isSyncLogEnabled)
+                .accessibilityIdentifier("settings.sync.recordLog")
+            NavigationLink("Sync Log") { SyncLogView(syncScheduler: syncScheduler) }
+                .accessibilityIdentifier("settings.sync.viewLog")
+        } footer: {
+            Text("Records manual syncs on this device. Turning this off clears the log.")
+        }
+    }
+}
+
+struct SyncLogView: View {
+    @ObservedObject var syncScheduler: SyncScheduler
+    @State private var copied = false
+
+    static func copy(_ log: String, to pasteboard: UIPasteboard = .general) {
+        pasteboard.setItems([[UTType.utf8PlainText.identifier: log]], options: [.localOnly: true])
+    }
+
+    var body: some View {
+        Group {
+            if let log = syncScheduler.lastSyncLog {
+                let lines = log.split(separator: "\n")
+                List {
+                    Section {
+                        Button {
+                            Self.copy(log)
+                            copied = true
+                            UIAccessibility.post(notification: .announcement, argument: String(localized: "Copied"))
+                        } label: {
+                            HStack {
+                                Label("Copy Sync Log", systemImage: copied ? "checkmark" : "document.on.document")
+                                if copied {
+                                    Spacer()
+                                    Text("Copied")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("settings.sync.copyLog")
+                    }
+
+                    Section {
+                        ForEach(lines.indices, id: \.self) { index in
+                            Text(verbatim: String(lines[index]))
+                                .font(.system(.footnote, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView("Sync Log", systemImage: "list.bullet.rectangle",
+                    description: syncScheduler.isSyncLogEnabled
+                        ? Text("Tap Sync Now in Accounts & Sync to record a log.")
+                        : Text("Turn on Record Sync Log in Accounts & Sync, then tap Sync Now to record a log."))
+            }
+        }
+        .navigationTitle("Sync Log")
+        .onChange(of: syncScheduler.lastSyncLog) { copied = false }
+        .toolbar {
+            if let log = syncScheduler.lastSyncLog {
+                ShareLink(item: log) {
+                    Label("Share Sync Log", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityIdentifier("settings.sync.shareLog")
             }
         }
     }
@@ -389,7 +472,7 @@ private struct AboutSection: View {
                 .sheet(isPresented: $showingTranslationDisclosure) {
                     // Reachable on demand, so there is no acknowledgement to record: the user
                     // opened it deliberately and it was already owed or already given.
-                    TranslationDisclosureSheet(onAcknowledge: {})
+                    TranslationDisclosureSheet(onAcknowledge: {}).blocksTaskLinks()
                 }
             }
 
@@ -468,6 +551,7 @@ private struct TaskBehaviorSection: View {
     @AppStorage("startupScreen") private var startupScreen = "last"
     @AppStorage("tabBarVisible") private var visibleTabsJSON = ""
     @AppStorage(TaskDefaultsPreferences.dueDateRuleKey) private var defaultDueDateRule: DefaultDueDateRule = .none
+    @AppStorage(TaskDefaultsPreferences.dueDateTypeKey) private var defaultDueDateType: TaskDefaultsPreferences.DueDateType = .timed
     @AppStorage(TaskDefaultsPreferences.reminderEnabledKey) private var defaultReminderEnabled = false
     @AppStorage(TaskDefaultsPreferences.allDayReminderMinutesKey) private var allDayReminderMinutes = TaskDefaultsPreferences.defaultAllDayReminderMinutes
     @AppStorage(TaskDefaultsPreferences.dueTimeMinutesKey) private var dueTimeMinutes = TaskDefaultsPreferences.defaultDueTimeMinutes
@@ -541,18 +625,29 @@ private struct TaskBehaviorSection: View {
             }
             .accessibilityHint("The due date applied to new tasks. Individual lists can override this, and you can change it per task.")
 
+            Picker(selection: $defaultDueDateType) {
+                Text("Timed").tag(TaskDefaultsPreferences.DueDateType.timed)
+                Text("All Day").tag(TaskDefaultsPreferences.DueDateType.allDay)
+            } label: {
+                Label("Default Due Date Type", systemImage: "clock.badge.checkmark")
+            }
+            .accessibilityIdentifier("settings.tasks.defaultDueDateType")
+
             Toggle(isOn: $defaultReminderEnabled) {
                 Label("Remind Me About New Tasks", systemImage: "bell")
             }
             .accessibilityHint("When on, new tasks that have a due date get a reminder automatically")
 
-            DatePicker(
-                selection: dueTimeBinding,
-                displayedComponents: .hourAndMinute
-            ) {
-                Label("Default Due Time", systemImage: "clock.badge.checkmark")
+            if defaultDueDateType == .timed {
+                DatePicker(
+                    selection: dueTimeBinding,
+                    displayedComponents: .hourAndMinute
+                ) {
+                    Label("Default Due Time", systemImage: "clock.badge.checkmark")
+                }
+                .accessibilityIdentifier("settings.tasks.defaultDueTime")
+                .accessibilityHint("The time of day given to new tasks when you pick a quick due date like Today or Tomorrow. You can still change the time, or mark a task All Day, per task.")
             }
-            .accessibilityHint("The time of day given to new tasks when you pick a quick due date like Today or Tomorrow. You can still change the time, or mark a task All Day, per task.")
 
             DatePicker(
                 selection: allDayReminderTimeBinding,
@@ -897,12 +992,12 @@ private struct CalendarSection: View {
     }
 
     private var hasNextcloudAccounts: Bool {
-        accounts.contains { $0.modelContext != nil && !$0.isDeleted && $0.mode != .vault }
+        accounts.contains { $0.modelContext != nil && !$0.isDeleted && $0.mode == .nextcloud }
     }
 
     private func syncCalendarsNow() {
         isSyncing = true
-        let accountIDs = accounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode != .vault }.map(\.id)
+        let accountIDs = accounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode == .nextcloud }.map(\.id)
         let container = modelContext.container
         Task { @MainActor in
             // Apple Calendar sync

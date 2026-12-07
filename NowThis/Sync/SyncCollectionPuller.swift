@@ -34,16 +34,27 @@ actor SyncCollectionPuller {
         let didPull: Bool
     }
 
+    struct MemberRetry: Sendable {
+        let status: Int?
+        let isWaiting: Bool
+        var isExhausted = false
+        var reportResponseStatus: Int? = 207
+    }
+
     struct Inventory: Sendable {
         var knownETags: [String: String]
         var accountedETags: [String: String] = [:]
         var invalidatedHrefs: Set<String> = []
+        var heldETags: [String: String] = [:]
     }
 
     /// Each callback must return only after its changes are durable. It may throw
     /// on cancellation/save failure; imported href/ETags then allow a later resume.
     struct Callbacks: Sendable {
         var progress: (@Sendable (SyncProgress.Stage, Int, Int?) async -> Void)? = nil
+        var deferSizeRetry: @Sendable (CalDAVClient.RemoteResource, Bool, Date?) async throws -> Void = { _, _, _ in }
+        var readBackoffs: @Sendable ([CalDAVClient.RemoteResource]) async throws -> [String: MemberRetry] = { _ in [:] }
+        var deferMemberRetry: @Sendable (CalDAVClient.RemoteResource, Int, Int?) async throws -> Void = { _, _, _ in }
         let manifestInventory: @Sendable () async throws -> Inventory
         let deltaInventory: @Sendable ([String]) async throws -> Inventory
         let applyBodies: @Sendable ([CalDAVClient.RemoteTask]) async throws -> Void
@@ -53,6 +64,9 @@ actor SyncCollectionPuller {
     }
 
     enum PullError: Error, Equatable {
+        case sizeLimitedMember
+        case localSizeLimitedMember
+        case unavailableMember(status: Int, reportResponseStatus: Int?)
         case alreadyRunning
         case incompleteBatch
         case etagChanged(href: String)
@@ -62,6 +76,8 @@ actor SyncCollectionPuller {
     private let transport: any SyncCollectionPullTransport
     private let now: @Sendable () -> Date
     private var isRunning = false
+    private var deferredMemberError: PullError?
+    private var deferredLocalSizeLimit = false
     private static let batchSize = 100
     private static let integrityInterval: TimeInterval = 600
 
@@ -88,6 +104,8 @@ actor SyncCollectionPuller {
               callbacks: Callbacks) async throws -> Result {
         guard !isRunning else { throw PullError.alreadyRunning }
         isRunning = true
+        deferredMemberError = nil
+        deferredLocalSizeLimit = false
         defer { isRunning = false }
         try Task.checkCancellation()
 
@@ -129,13 +147,18 @@ actor SyncCollectionPuller {
             ? calendar.syncToken : nil
         try Task.checkCancellation()
         await callbacks.progress?(.inventory, 0, nil)
-        let manifest = try await transport.fetchTaskManifest(baseURL: baseURL,
-            calendarPath: calendar.href, credentials: credentials)
+        let manifest: [CalDAVClient.RemoteResource]
+        do {
+            manifest = try await transport.fetchTaskManifest(baseURL: baseURL,
+                calendarPath: calendar.href, credentials: credentials)
+        } catch CalDAVError.invalidResponse {
+            throw SyncFailure.TaskImportIssue(stage: .inventory, reason: .invalidDAVResponse)
+        }
         try Task.checkCancellation()
         try validateResources(manifest)
         let inventory = try await callbacks.manifestInventory()
         try await applyResources(manifest, baseURL: baseURL, calendarPath: calendar.href,
-            credentials: credentials, knownETags: inventory.knownETags, forceBodies: forceBodies, callbacks: callbacks)
+            credentials: credentials, knownETags: inventory.knownETags, heldETags: inventory.heldETags, forceBodies: forceBodies, callbacks: callbacks)
         try Task.checkCancellation()
         await callbacks.progress?(.finishing, manifest.count, manifest.count)
         try await callbacks.reconcileCompleteManifest(manifest, Set(inventory.knownETags.keys))
@@ -158,8 +181,13 @@ actor SyncCollectionPuller {
         while let token = cursor.token {
             try Task.checkCancellation()
             seenTokens.insert(token)
-            let page = try await transport.fetchSyncDelta(baseURL: baseURL, calendarPath: calendar.href,
-                syncToken: token, credentials: credentials)
+            let page: CalDAVClient.SyncDeltaPage
+            do {
+                page = try await transport.fetchSyncDelta(baseURL: baseURL, calendarPath: calendar.href,
+                    syncToken: token, credentials: credentials)
+            } catch CalDAVError.invalidResponse {
+                throw SyncFailure.TaskImportIssue(stage: .inventory, reason: .invalidDAVResponse)
+            }
             try Task.checkCancellation()
             guard !page.nextToken.isEmpty,
                   !page.hasMore || !seenTokens.contains(page.nextToken) else {
@@ -172,10 +200,12 @@ actor SyncCollectionPuller {
                 throw PullError.incompleteBatch
             }
             var known: [String: String] = [:]
+            var held: [String: String] = [:]
             for start in stride(from: 0, to: page.resources.count, by: Self.batchSize) {
                 try Task.checkCancellation()
                 let batch = page.resources[start..<min(start + Self.batchSize, page.resources.count)]
                 let inventory = try await callbacks.deltaInventory(batch.map(\.href))
+                held.merge(inventory.heldETags) { _, new in new }
                 for resource in batch {
                     let href = resource.href
                     guard !earlierDeletions.contains(href), !inventory.invalidatedHrefs.contains(href) else { continue }
@@ -187,7 +217,7 @@ actor SyncCollectionPuller {
                 }
             }
             try await applyResources(page.resources, baseURL: baseURL, calendarPath: calendar.href,
-                credentials: credentials, knownETags: known, forceBodies: false, callbacks: callbacks)
+                credentials: credentials, knownETags: known, heldETags: held, forceBodies: false, callbacks: callbacks)
             if !page.deletedHrefs.isEmpty {
                 try Task.checkCancellation()
                 try await callbacks.deleteExplicit(page.deletedHrefs)
@@ -217,51 +247,105 @@ actor SyncCollectionPuller {
 
     private func applyResources(_ resources: [CalDAVClient.RemoteResource], baseURL: String,
                                 calendarPath: String, credentials: CalDAVClient.Credentials,
-                                knownETags: [String: String], forceBodies: Bool,
+                                knownETags: [String: String], heldETags: [String: String], forceBodies: Bool,
                                 callbacks: Callbacks) async throws {
         // Inventory entries are small values. Keep only one body request/application
         // in flight; neither this layer nor the inventory claims a total byte cap.
-        let needed = resources.filter { forceBodies || knownETags[$0.href] != $0.etag }
+        var deferred = false
         var completed = 0
-        await callbacks.progress?(.downloading, 0, needed.count)
-        var batch: [CalDAVClient.RemoteResource] = []
-        batch.reserveCapacity(Self.batchSize)
-        for resource in needed {
+        let total = resources.filter { heldETags[$0.href] != $0.etag && (forceBodies || knownETags[$0.href] != $0.etag) }.count
+        await callbacks.progress?(.downloading, 0, total)
+        for start in stride(from: 0, to: resources.count, by: Self.batchSize) {
             try Task.checkCancellation()
-            batch.append(resource)
-            if batch.count == Self.batchSize {
-                try await applyBatch(batch, baseURL: baseURL, calendarPath: calendarPath,
-                    credentials: credentials, callbacks: callbacks)
-                completed += batch.count
-                await callbacks.progress?(.downloading, completed, needed.count)
-                batch.removeAll(keepingCapacity: true)
+            let end = min(start + Self.batchSize, resources.count)
+            let batch = Array(resources[start..<end])
+            let memberRetries = try await callbacks.readBackoffs(batch)
+            let candidates = batch.filter { resource in
+                heldETags[resource.href] != resource.etag &&
+                (forceBodies || knownETags[resource.href] != resource.etag || heldETags[resource.href] != nil || memberRetries[resource.href] != nil)
             }
+            let eligible = candidates.filter { memberRetries[$0.href]?.isWaiting != true }
+            for retry in memberRetries.values where retry.isWaiting {
+                deferred = true
+                if retry.isExhausted { SyncLog.current?.record(.automaticRetryLimit) }
+                if let status = retry.status {
+                    if status != 413 {
+                        deferredMemberError = .unavailableMember(status: status, reportResponseStatus: retry.reportResponseStatus)
+                    }
+                    SyncLog.current?.record(.readDeferred(previousHTTP: status))
+                } else {
+                    deferredLocalSizeLimit = true
+                    SyncLog.current?.record(.readDeferredLocalLimit)
+                }
+            }
+            if !eligible.isEmpty {
+                let complete = try await applyBatch(eligible, baseURL: baseURL, calendarPath: calendarPath,
+                    credentials: credentials, callbacks: callbacks)
+                if !complete { deferred = true }
+            }
+            completed += candidates.count
+            if !candidates.isEmpty { await callbacks.progress?(.downloading, completed, max(total, completed)) }
         }
-        if !batch.isEmpty {
-            try await applyBatch(batch, baseURL: baseURL, calendarPath: calendarPath,
-                credentials: credentials, callbacks: callbacks)
-            completed += batch.count
-            await callbacks.progress?(.downloading, completed, needed.count)
-        }
+        if let deferredMemberError { throw deferredMemberError }
+        if deferredLocalSizeLimit { throw PullError.localSizeLimitedMember }
+        if deferred { throw PullError.sizeLimitedMember }
     }
 
+    /// False means an individual member was refused even after the scoped GET.
+    /// Its siblings can still be applied before the caller withholds the cursor.
     private func applyBatch(_ resources: [CalDAVClient.RemoteResource], baseURL: String,
                             calendarPath: String, credentials: CalDAVClient.Credentials,
-                            callbacks: Callbacks) async throws {
+                            callbacks: Callbacks) async throws -> Bool {
         try Task.checkCancellation()
         let bodies: [CalDAVClient.RemoteTask]
         do {
             bodies = try await transport.fetchTaskBatch(baseURL: baseURL, calendarPath: calendarPath,
                 hrefs: resources.map(\.href), credentials: credentials)
+        } catch let partial as DAVPartialTaskBatch {
+            try Task.checkCancellation()
+            let expected = Dictionary(uniqueKeysWithValues: resources.map { ($0.href, $0) })
+            var seen: Set<String> = []
+            for body in partial.bodies {
+                guard let resource = expected[body.href], seen.insert(body.href).inserted,
+                      !body.icsData.isEmpty else { throw PullError.incompleteBatch }
+                guard body.etag == resource.etag else { throw PullError.etagChanged(href: body.href) }
+            }
+            for (href, status) in partial.failed {
+                guard expected[href] != nil, seen.insert(href).inserted, [403, 404, 410].contains(status) else { throw PullError.incompleteBatch }
+            }
+            guard seen.count == resources.count else { throw PullError.incompleteBatch }
+            for (href, status) in partial.failed {
+                try await callbacks.deferMemberRetry(expected[href]!, status, partial.reportResponseStatus)
+                deferredMemberError = .unavailableMember(status: status, reportResponseStatus: partial.reportResponseStatus)
+            }
+            try await callbacks.applyBodies(partial.bodies)
+            try Task.checkCancellation()
+            return false
+        } catch CalDAVError.invalidResponse {
+            throw SyncFailure.TaskImportIssue(stage: .download, reason: .invalidDAVResponse)
+        } catch let error as RetryDeferredError where resources.count == 1 && error.httpStatusCode == 413 && error.receivedResponse {
+            try await callbacks.deferSizeRetry(resources[0], false, error.deadline)
+            throw error
         } catch {
             try Task.checkCancellation()
+            if resources.count == 1 {
+                let localLimit = error is DAVResponseLimitError
+                let serverLimit: Bool
+                if case CalDAVError.serverError(statusCode: 413) = error { serverLimit = true }
+                else { serverLimit = false }
+                if localLimit || serverLimit {
+                    try await callbacks.deferSizeRetry(resources[0], localLimit, nil)
+                    deferredLocalSizeLimit = deferredLocalSizeLimit || localLimit
+                    return false
+                }
+            }
             guard resources.count > 1, Self.isBatchLimit(error) else { throw error }
             let middle = resources.count / 2
-            try await applyBatch(Array(resources[..<middle]), baseURL: baseURL, calendarPath: calendarPath,
+            let firstComplete = try await applyBatch(Array(resources[..<middle]), baseURL: baseURL, calendarPath: calendarPath,
                 credentials: credentials, callbacks: callbacks)
-            try await applyBatch(Array(resources[middle...]), baseURL: baseURL, calendarPath: calendarPath,
+            let lastComplete = try await applyBatch(Array(resources[middle...]), baseURL: baseURL, calendarPath: calendarPath,
                 credentials: credentials, callbacks: callbacks)
-            return
+            return firstComplete && lastComplete
         }
         try Task.checkCancellation()
         let expected = Dictionary(uniqueKeysWithValues: resources.map { ($0.href, $0.etag) })
@@ -276,11 +360,12 @@ actor SyncCollectionPuller {
         }
         try await callbacks.applyBodies(bodies)
         try Task.checkCancellation()
+        return true
     }
 
     private static func isBatchLimit(_ error: any Error) -> Bool {
         if error is DAVResponseLimitError { return true }
-        if case CalDAVError.serverError(statusCode: 507) = error { return true }
+        if case let CalDAVError.serverError(status) = error { return status == 413 || status == 507 }
         if let error = error as? HTTPRetryError { return error.statusCode == 507 }
         return false
     }

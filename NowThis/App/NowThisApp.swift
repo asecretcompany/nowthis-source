@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import SwiftData
 import CoreSpotlight
+import Observation
 import os
 
 /// The main entry point for the NowThis app.
@@ -21,7 +22,9 @@ struct NowThisApp: App {
 
     private static func makeStoreOpenCoordinator() -> StoreOpenCoordinator<ModelContainer, StoreOpenFailure> {
         StoreOpenCoordinator(protect: { open in
-            StoreOpenBackgroundTask().perform(open: open)
+            withExtendedLifetime(StoreOpenBackgroundTask()) { protection in
+                protection.perform(open: open)
+            }
         }) {
             do {
                 if let fixture = try PerformanceLaunchFixture.openIfRequested() { return .success(fixture) }
@@ -68,7 +71,7 @@ struct NowThisApp: App {
     /// Shared sync engine used by both foreground (`SyncScheduler`) and
     /// background (`BackgroundSyncManager`) paths. The actor-held `isRunning`
     /// flag prevents concurrent syncs from creating duplicate tasks.
-    private static let sharedSyncEngine = SyncEngine()
+    private static let sharedSyncEngine = PerformanceLaunchFixture.makeSyncEngine()
 
     /// Purchased support ownership and its deadline-aware, idempotent listener.
     private let proEntitlement = ProEntitlement()
@@ -81,6 +84,7 @@ struct NowThisApp: App {
     init() {
         let coordinator = Self.makeStoreOpenCoordinator()
         let scheduler = SyncScheduler(syncEngine: Self.sharedSyncEngine,
+                                      keychainManager: PerformanceLaunchFixture.syncKeychain(),
                                       onCommittedTaskChange: { GeofenceManager.shared.requestReconciliation() })
         _syncScheduler = StateObject(wrappedValue: scheduler)
 
@@ -131,12 +135,15 @@ struct NowThisApp: App {
 
     var body: some Scene {
         WindowGroup {
+            TaskCaptureScene(onTaskLink: handleDeepLink, content: sceneRoot)
+        }
+    }
+
+    private func sceneRoot(capture: Binding<Bool>) -> some View {
+        Group {
             if let modelContainer = storeLaunchDelegate.storeOpenState?.container,
                let watchBridge {
-            ContentView(deepLinkTaskID: $deepLinkTaskID)
-                .onOpenURL { url in
-                    handleDeepLink(url)
-                }
+            ContentView(deepLinkTaskID: $deepLinkTaskID, capture: capture)
                 .onContinueUserActivity(
                     CSSearchableItemActionType
                 ) { activity in
@@ -239,5 +246,57 @@ struct NowThisApp: App {
             return
         }
         deepLinkTaskID = taskID
+    }
+}
+
+
+/// Bridges the host-process intent to one foreground window. Requests claimed by
+/// a window remain with that scene through store recovery and onboarding.
+@MainActor
+@Observable
+final class TaskCaptureInbox {
+    static let shared = TaskCaptureInbox()
+
+    private(set) var hasPendingRequest = false
+
+    func request() {
+        hasPendingRequest = true
+    }
+
+    func claim() -> Bool {
+        guard hasPendingRequest else { return false }
+        hasPendingRequest = false
+        return true
+    }
+}
+
+private struct TaskCaptureScene<Content: View>: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pending = false
+    let onTaskLink: (URL) -> Void
+    @ViewBuilder let content: (Binding<Bool>) -> Content
+
+    var body: some View {
+        content($pending)
+            .onChange(of: TaskCaptureInbox.shared.hasPendingRequest, initial: true) { _, _ in
+                claimRequest()
+            }
+            .onChange(of: scenePhase) { _, _ in
+                claimRequest()
+            }
+            .onOpenURL { url in
+                if url.scheme == "nowthis", url.host == "new-task",
+                   url.path.isEmpty, url.query == nil, url.fragment == nil {
+                    pending = true
+                } else {
+                    onTaskLink(url)
+                }
+            }
+    }
+
+    private func claimRequest() {
+        if scenePhase == .active, TaskCaptureInbox.shared.claim() {
+            pending = true
+        }
     }
 }

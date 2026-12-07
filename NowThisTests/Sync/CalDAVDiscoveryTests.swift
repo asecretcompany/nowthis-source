@@ -10,6 +10,216 @@ struct CalDAVDiscoveryTests {
         CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: responses), retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
     }
 
+    @Test func genericEndpointFindsAdvertisedPrincipalAndTaskCollections() async throws {
+        let host = "generic-" + UUID().uuidString.lowercased() + ".invalid"
+        let endpoint = "https://\(host):8443/dav%20prefix/"
+        let home = "/dav%20prefix/calendars/a1b2/"
+        let calendar = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+        let read = "<d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>"
+        let missing = """
+            <d:response><d:href>trashbin/</d:href>
+              <d:propstat><d:prop>\(calendar)\(read)</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              <d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+            </d:response>
+            """
+        let dav = client(host, [
+            .init(body: multi(prop("/dav%20prefix/", "<d:current-user-principal><d:href>principals/a1b2/</d:href></d:current-user-principal>"))),
+            .init(body: multi(prop("/dav%20prefix/principals/a1b2/", "<c:calendar-home-set><d:href>../../calendars/a1b2/</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop(home, "<d:resourcetype><d:collection/></d:resourcetype>") + missing
+                + prop("events/", calendar + "<c:supported-calendar-component-set><c:comp name=\"VEVENT\"/></c:supported-calendar-component-set>")
+                + prop("ordinary/", "<d:resourcetype><d:collection/></d:resourcetype>")))
+        ])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse(endpoint), credentials: credentials)
+        #expect(result.identityURL.absoluteString == "https://\(host):8443/dav%20prefix/principals/a1b2/")
+        #expect(result.calendars.live.map(\.href) == ["https://\(host):8443" + home + "trashbin/"])
+        #expect(result.calendars.live.first?.isReadOnly == true)
+        #expect(result.calendars.trashed.isEmpty)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.map(\.url.absoluteString) ==
+            [endpoint, "https://\(host):8443/dav%20prefix/principals/a1b2/", "https://\(host):8443" + home])
+        #expect(requests.allSatisfy { !String(decoding: $0.body, as: UTF8.self).contains("nextcloud.com") })
+    }
+
+    @Test func genericDiscoveryResolvesRelativeLinksAgainstCanonicalHome() async throws {
+        let host = "generic-relative-home-" + UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let dav = client(host, [
+            .init(body: multi(prop("/dav/", "<c:calendar-home-set><d:href>/home</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop("home/", "<d:resourcetype><d:collection/></d:resourcetype>") + prop("tasks/", """
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+                """)))
+        ])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse(base + "/dav/"), credentials: credentials)
+        #expect(result.identityURL.absoluteString == base + "/home/")
+        #expect(result.calendars.live.map(\.href) == [base + "/home/tasks/"])
+    }
+
+    @Test func directGenericCollectionVerifiesIdentityAndReadPrivileges() async throws {
+        let host = "direct-" + UUID().uuidString.lowercased() + ".invalid"
+        let target = "/dav%20prefix/owner/Inbox%2FOne"
+        let dav = client(host, [.init(body: multi(prop(target + "/", """
+            <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+            <d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>
+            """)))])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse("https://\(host)" + target), credentials: credentials)
+        #expect(result.isDirectCollection)
+        #expect(result.identityURL.absoluteString == "https://\(host)" + target + "/")
+        #expect(result.calendars.live.map(\.href) == ["https://\(host)" + target + "/"])
+        #expect(result.calendars.live.first?.isReadOnly == true)
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.url.absoluteString) == ["https://\(host)" + target])
+    }
+
+    @Test func directGenericCollectionKeepsAdvertisedPrincipalWithoutWideningScope() async throws {
+        let host = "direct-principal-" + UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let target = "/home/shared/"
+        let dav = client(host, [.init(body: multi(prop(target, """
+            <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+            <d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>
+            <d:current-user-principal><d:href>/principals/reader/</d:href></d:current-user-principal>
+            <c:calendar-home-set><d:href>/other-home/</d:href></c:calendar-home-set>
+            """)))])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse(base + target), credentials: credentials)
+        #expect(result.isDirectCollection)
+        #expect(result.identityURL.absoluteString == base + "/principals/reader/")
+        #expect(result.calendarHomeURL.absoluteString == base + target)
+        #expect(result.calendars.live.map(\.href) == [base + target])
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.url.absoluteString) == [base + target])
+    }
+
+    @Test func genericEndpointTriesOnlySameOriginWellKnownAfter404() async throws {
+        let host = "generic-well-known-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [
+            .init(status: 404, body: ""),
+            .init(body: multi(prop("/.well-known/caldav", "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop("/home/", "<d:resourcetype><d:collection/></d:resourcetype>")))
+        ])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse("https://\(host):9443/prefix"), credentials: credentials)
+        #expect(!result.isDirectCollection)
+        #expect(result.identityURL.absoluteString == "https://\(host):9443/home/")
+        #expect(result.calendars.live.isEmpty)
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.url.absoluteString) ==
+            ["https://\(host):9443/prefix", "https://\(host):9443/.well-known/caldav", "https://\(host):9443/home/"])
+    }
+
+    @Test func genericWellKnownFollowsSameOriginRedirect() async throws {
+        let host = "generic-redirect-" + UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let dav = client(host, [
+            .init(status: 404, body: ""),
+            .init(status: 301, body: "", headers: ["Location": base + "/dav/"],
+                redirectURL: URL(string: base + "/dav/")),
+            .init(body: multi(prop("/dav/", "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop("/home/", "<d:resourcetype><d:collection/></d:resourcetype>")))
+        ])
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse(base + "/"), credentials: credentials)
+        #expect(result.calendarHomeURL.absoluteString == base + "/home/")
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.path) == ["/", "/.well-known/caldav", "/dav", "/home"])
+    }
+
+    @Test func genericDiscoveryNeverAuthorizesCrossOriginRedirect() async throws {
+        let host = "generic-origin-" + UUID().uuidString.lowercased() + ".invalid"
+        let other = "generic-other-" + UUID().uuidString.lowercased() + ".invalid"
+        _ = ScriptedDAVProtocol.install(host: other, responses: [.init(body: "private")])
+        let dav = client(host, [
+            .init(status: 302, body: "", redirectURL: URL(string: "https://\(other)/dav/"))
+        ])
+        do {
+            _ = try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/dav/"), credentials: credentials)
+            Issue.record("Expected cross-origin redirect rejection")
+        } catch let failure as DAVDiscoveryFailure {
+            #expect(failure.reason == .untrustedAddress)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
+        #expect(ScriptedDAVProtocol.requests(host: other).isEmpty)
+    }
+
+    @Test(arguments: [401, 403])
+    func genericDiscoveryStopsOnRejectedCredentials(_ status: Int) async throws {
+        let host = "generic-denied-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [.init(status: status, body: "")])
+        await #expect(throws: CalDAVError.self) {
+            try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/dav/"), credentials: credentials)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
+    }
+
+    @Test func genericDiscoveryRejectsHTMLLogin() async throws {
+        let host = "generic-html-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [.init(status: 200, body: "<html><body>Sign in</body></html>")])
+        do {
+            _ = try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/dav/"), credentials: credentials)
+            Issue.record("Accepted HTML as a DAV endpoint")
+        } catch let failure as DAVDiscoveryFailure {
+            #expect(failure.reason == .unsupportedResponse)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
+    }
+
+    @Test(arguments: ["/home/other/", "/home/task%2Ffolder/", "/home/Tasks/"])
+    func genericDirectDiscoveryRejectsDifferentCollection(_ returnedHref: String) async throws {
+        let host = "generic-wrong-collection-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [.init(body: multi(prop(returnedHref, """
+            <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+            <d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>
+            """)))])
+        await #expect(throws: DAVDiscoveryFailure.self) {
+            try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/home/tasks/"), credentials: credentials)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
+    }
+
+    @Test(arguments: [("VEVENT", "read"), ("VTODO", "write")])
+    func genericDirectDiscoveryRequiresTaskSupportAndReadAccess(component: String, privilege: String) async throws {
+        let host = "generic-direct-ineligible-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [.init(body: multi(prop("/home/list/", """
+            <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="\(component)"/></c:supported-calendar-component-set>
+            <d:current-user-privilege-set><d:privilege><d:\(privilege)/></d:privilege></d:current-user-privilege-set>
+            """)))])
+        await #expect(throws: (any Error).self) {
+            try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/home/list/"), credentials: credentials)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).count == 1)
+    }
+
+    @Test(arguments: [
+        "/home/tasks/",
+        "/other/",
+        "/home/"
+    ])
+    func genericDiscoveryRejectsIncompleteOrMalformedHome(_ returnedHref: String) async throws {
+        let host = "generic-incomplete-" + UUID().uuidString.lowercased() + ".invalid"
+        let dav = client(host, [
+            .init(body: multi(prop("/dav/", "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop(returnedHref, "<d:resourcetype/>")))
+        ])
+        do {
+            _ = try await CalDAVDiscovery(client: dav).discover(
+                address: CalDAVServerAddress.parse("https://\(host)/dav/"), credentials: credentials)
+            Issue.record("Expected an incomplete listing to fail")
+        } catch let failure as DAVDiscoveryFailure {
+            #expect(failure.stage == .collections)
+            #expect(failure.reason == .incompleteListing)
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.depth) == ["0", "1"])
+    }
+
     @Test func emailLoginUsesAdvertisedPrincipal() async throws {
         let host = "discovery-" + UUID().uuidString.lowercased() + ".invalid"
         let root = "/remote.php/dav/"
@@ -34,6 +244,26 @@ struct CalDAVDiscoveryTests {
         let address = try NextcloudServerAddress.parse("https://\(host)")
         do { _ = try await CalDAVDiscovery(client: client).discover(address: address, credentials: credentials); Issue.record("Unexpected discovery success") } catch { }
         #expect(!ScriptedDAVProtocol.requests(host: host).map(\.path).contains("/wrong/"))
+    }
+
+    @Test func resourceLevelNotFoundTriesWellKnownDiscovery() async throws {
+        let host = "multistatus-not-found-" + UUID().uuidString.lowercased() + ".invalid"
+        let missing = """
+            <d:response><d:href>/remote.php/dav/</d:href>
+            <d:status>HTTP/1.1 404 Not Found</d:status></d:response>
+            """
+        let dav = client(host, [
+            .init(body: multi(missing)),
+            .init(body: multi(prop("/.well-known/caldav", "<d:current-user-principal><d:href>/user/</d:href></d:current-user-principal>"))),
+            .init(body: multi(prop("/user/", "<c:calendar-home-set><d:href>/user/calendars/</d:href></c:calendar-home-set>"))),
+            .init(body: multi(prop("/user/calendars/", "<d:resourcetype><d:collection/></d:resourcetype>")))
+        ])
+        let address = try NextcloudServerAddress.parse("https://\(host)")
+        let result = try await CalDAVDiscovery(client: dav).discover(address: address, credentials: credentials)
+        #expect(result.calendarHomeURL.absoluteString == "https://\(host)/user/calendars/")
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.path) == [
+            "/remote.php/dav", "/.well-known/caldav", "/user", "/user/calendars"
+        ])
     }
 
     @Test func directHomeWithEmptyListingIsAuthoritative() async throws {
@@ -94,6 +324,45 @@ struct CalDAVDiscoveryTests {
         let child = "<d:response><d:href>/home/tasks/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name=\"VTODO\"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:current-user-privilege-set/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>"
         let result = try await runListing(prop("/home/", "<d:resourcetype/>") + child, host: host)
         #expect(result.calendars.live.count == 1)
+    }
+
+    @Test func undefinedComponentSetAllowsTasksOnlyOnCalendarResources() async throws {
+        let host = "default-components-" + UUID().uuidString.lowercased() + ".invalid"
+        func withoutComponentSet(_ href: String, type: String) -> String {
+            """
+            <d:response><d:href>\(href)</d:href>
+              <d:propstat><d:prop><d:resourcetype><d:collection/>\(type)</d:resourcetype></d:prop>
+                <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              <d:propstat><d:prop><c:supported-calendar-component-set/></d:prop>
+                <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+            </d:response>
+            """
+        }
+        let events = prop("/home/events/", """
+            <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+            """)
+        let listing = prop("/home/", "<d:resourcetype><d:collection/></d:resourcetype>")
+            + withoutComponentSet("/home/mixed/", type: "<c:calendar/>")
+            + withoutComponentSet("/home/files/", type: "") + events
+
+        let result = try await runListing(listing, host: host)
+        #expect(result.calendars.live.map(\.href) == ["https://\(host)/home/mixed/"])
+    }
+
+    @Test(arguments: ["", "<d:propstat><d:prop><c:supported-calendar-component-set/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"])
+    func incompleteOrDeniedComponentEvidenceCannotAuthorizeAnEmptyListing(_ componentEvidence: String) async {
+        let host = "uncertain-components-" + UUID().uuidString.lowercased() + ".invalid"
+        let child = """
+            <d:response><d:href>/home/tasks/</d:href>
+              <d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype></d:prop>
+                <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              \(componentEvidence)
+            </d:response>
+            """
+        await #expect(throws: (any Error).self) {
+            try await runListing(prop("/home/", "<d:resourcetype/>") + child, host: host)
+        }
     }
 
     @Test func htmlStopsCandidateTraversal() async throws {
@@ -340,8 +609,9 @@ struct CalDAVDiscoveryTests {
 
     @Test func sameOriginRedirectStillDiscoversLists() async throws {
         let host = "vpn-safe-redirect-" + UUID().uuidString.lowercased() + ".invalid"
+        let location = "https://\(host)/dav/"
         let config = ScriptedDAVProtocol.install(host: host, responses: [
-            .init(status: 301, body: "", redirectURL: URL(string: "https://\(host)/dav/")),
+            .init(status: 301, body: "", headers: ["Location": location], redirectURL: URL(string: location)),
             .init(body: multi(prop("/dav/", "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))),
             .init(body: multi(prop("/home/", "<d:resourcetype/>")))
         ])
@@ -350,14 +620,16 @@ struct CalDAVDiscoveryTests {
         #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == ["PROPFIND", "PROPFIND", "PROPFIND"])
     }
 
-    @Test func redirectLoopStopsWithUsefulError() async throws {
+    @Test func longRedirectChainStopsAtHopLimit() async throws {
         let host = "vpn-loop-" + UUID().uuidString.lowercased() + ".invalid"
-        let config = ScriptedDAVProtocol.install(host: host, responses: Array(repeating:
-            .init(status: 302, body: "", redirectURL: URL(string: "https://\(host)/loop/")), count: 8))
+        let config = ScriptedDAVProtocol.install(host: host, responses: (1...8).map {
+            let location = "https://\(host)/hop/\($0)/"
+            return .init(status: 302, body: "", headers: ["Location": location], redirectURL: URL(string: location))
+        })
         do {
             _ = try await ServerURLValidator.testConnection(baseURL: "https://\(host)",
                 username: "fixture", password: "secret", configuration: config)
-            Issue.record("Redirect loop succeeded")
+            Issue.record("Redirect chain exceeded the hop limit")
         } catch let error as URLError {
             #expect(error.code == .httpTooManyRedirects)
         } catch { Issue.record("Expected redirect limit error, received \(error)") }

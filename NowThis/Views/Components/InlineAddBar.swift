@@ -9,6 +9,7 @@ import SwiftUI
 /// The expand button opens the full QuickAddView sheet for detailed setup.
 struct InlineAddBar: View {
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var title: String
     var isFocused: FocusState<Bool>.Binding
     /// Human label for the due-date chip, e.g. "Today" or "No date".
@@ -25,10 +26,10 @@ struct InlineAddBar: View {
         VStack(spacing: 0) {
             // The due-date chip row only appears while composing, keeping the
             // idle bar minimal.
-            if isFocused.wrappedValue || onCancel != nil {
+            if isFocused.wrappedValue || !title.isEmpty || onCancel != nil {
                 dueDateChipRow
                     .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                    .padding(.top, 2)
                     .transition(.opacity)
             }
 
@@ -57,6 +58,8 @@ struct InlineAddBar: View {
                         Image(systemName: "arrow.up.circle.fill")
                             .foregroundStyle(.blue)
                             .font(.title3)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(String(localized: "tasks.a11y.addTask",
                                                defaultValue: "Add task",
@@ -69,14 +72,16 @@ struct InlineAddBar: View {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .foregroundStyle(.secondary)
                         .font(.subheadline)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Expand to full task creation")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
         }
         .modifier(InlineAddBarBackground())
-        .animation(.easeInOut(duration: 0.2), value: isFocused.wrappedValue)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isFocused.wrappedValue)
     }
 
     /// Row of quick due-date choices surfaced while composing a task.
@@ -102,6 +107,8 @@ struct InlineAddBar: View {
                         in: Capsule()
                     )
                     .foregroundStyle(dueRuleIsSet ? Color.blue : Color.secondary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("Due date for new task")
             .accessibilityValue(dueRuleLabel)

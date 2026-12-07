@@ -6,11 +6,164 @@ import Testing
 @Suite("Multi-VTODO resource safety", .serialized)
 @MainActor
 struct MultiVTODOResourceSafetyTests {
-    static func body(exceptionFirst: Bool = false, missingSiblingUID: Bool = false) -> String {
+    static func body(exceptionFirst: Bool = false, missingSiblingUID: Bool = false, matchingSeries: Bool = false) -> String {
         let master = "BEGIN:VTODO\nUID:series\nSUMMARY:Master\nRRULE:FREQ=DAILY\nEND:VTODO"
-        let exception = "BEGIN:VTODO\n" + (missingSiblingUID ? "" : "UID:series\n")
+        let siblingUID = matchingSeries ? "series" : "unrelated"
+        let exception = "BEGIN:VTODO\n" + (missingSiblingUID ? "" : "UID:\(siblingUID)\n")
             + "RECURRENCE-ID:20261111T120000Z\nSUMMARY:Exception\nEND:VTODO"
         return "BEGIN:VCALENDAR\nVERSION:2.0\n" + (exceptionFirst ? exception + "\n" + master : master + "\n" + exception) + "\nEND:VCALENDAR"
+    }
+
+    @Test("A master with historical occurrences imports once and completes sync", arguments: [false, true])
+    func engineImportsRecurringSeries(hasActiveRule: Bool) async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let container = try DAVSyncScenario.container()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let account = try #require(try container.mainContext.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        container.mainContext.insert(list)
+        SyncEngine.markCategoriesCaughtUp(listID: list.id)
+        try container.mainContext.save()
+        var body = Self.body(exceptionFirst: true, matchingSeries: true)
+        if !hasActiveRule {
+            body = body.replacingOccurrences(of: "RRULE:FREQ=DAILY\n", with: "")
+        }
+        let href = "/one/series.ics"
+        if !hasActiveRule {
+            try DAVSyncScenario.seedRecentCheckpoint(for: list, in: container)
+            let holdID = SyncImportCheckpoint.holdIdentity(accountID: account.id, listID: list.id,
+                baseURL: account.serverBaseURL, username: account.username)
+            try SyncImportCheckpoint.updateHolds([.init(href: href, etag: "e1", todo: nil, shape: .unsupported)],
+                id: holdID, in: container.mainContext)
+            let rows = try container.mainContext.fetch(FetchDescriptor<SyncMetadata>())
+            let hold = try #require(rows.first { $0.id.hasPrefix(holdID + ":resource:") })
+            hold.syncToken = "unsupported|3"
+            try container.mainContext.save()
+        }
+        let manifest = DAVSyncScenario.multistatus(DAVSyncScenario.prop(href, "<d:getetag>e1</d:getetag>"))
+        let bodies = DAVSyncScenario.multistatus(DAVSyncScenario.prop(href,
+            "<d:getetag>e1</d:getetag><c:calendar-data>\(body)</c:calendar-data>"))
+        let configuration = ScriptedDAVProtocol.install(host: host,
+            responses: DAVSyncScenario.discovery(paths: ["/one/"]) + [.init(body: manifest), .init(body: bodies)])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: configuration,
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        let outcome = await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: "https://" + host,
+            credentials: .init(username: "fixture", password: "fixture"), modelContainer: container,
+            reconcileNotifications: false)
+        #expect(outcome.status == .completed)
+        let stored = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        #expect(stored.map(\.title) == ["Master"])
+        #expect(stored.first?.isCalDAVSeriesReadOnly == true)
+        #expect(ScriptedDAVProtocol.requests(host: host).allSatisfy { $0.method != "PUT" && $0.method != "DELETE" })
+    }
+
+    @Test("Series edit uses an exact conditional PUT and leaves the saved occurrence unchanged")
+    func seriesEditWritesWholeResource() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let (container, task, credentials, original) = try await editableSeries(host: host)
+        let expected = original
+            .replacingOccurrences(of: "SUMMARY:Master\n", with: "SUMMARY:Updated\n")
+            .replacingOccurrences(of: "RRULE:FREQ=DAILY\nEND:VTODO", with: "RRULE:FREQ=DAILY\nDESCRIPTION:New notes\nEND:VTODO")
+        let getBody = original.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n"
+        let confirmed = expected.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n"
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 200, body: getBody, headers: ["ETag": "\"e1\""]),
+            .init(status: 204, body: ""),
+            .init(status: 200, body: confirmed, headers: ["ETag": "\"e2\""])
+        ])
+        let client = CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let reconciled = try await CalDAVSeriesEditor.save(task: task, title: "Updated", notes: "New notes",
+            expectedETag: "e1", in: container.mainContext, client: client, keychain: credentials)
+        #expect(reconciled)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.map(\.method) == ["GET", "PUT", "GET"])
+        let put = try #require(requests.first { $0.method == "PUT" })
+        #expect(put.path == "/one/series.ics")
+        #expect(put.ifMatch == "\"e1\"")
+        #expect(put.ifNoneMatch == nil)
+        #expect(put.cachePolicy == .reloadIgnoringLocalCacheData)
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(saved.title == "Updated")
+        #expect(saved.notes == "New notes")
+        #expect(saved.etag == "e2")
+        #expect(saved.isCalDAVSeriesReadOnly && !saved.isDirty)
+        let output = String(decoding: put.body, as: UTF8.self)
+        #expect(output.utf8.elementsEqual(confirmed.utf8))
+    }
+
+    @Test("Series edit refuses changed or weak ETags and does not retry a conflict", arguments: [0, 1, 2])
+    func seriesEditRefusesUnsafeRevision(response: Int) async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let (container, task, credentials, original) = try await editableSeries(host: host)
+        let changed = original.replacingOccurrences(of: "SUMMARY:Exception", with: "SUMMARY:Server edit")
+        let tag = ["\"e2\"", "W/\"e1\"", "\"e1\""][response]
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 200, body: response == 0 ? changed : original, headers: ["ETag": tag]),
+            .init(status: 412, body: "", headers: ["ETag": "\"e3\""])
+        ])
+        let client = CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        await #expect(throws: (any Error).self) {
+            try await CalDAVSeriesEditor.save(task: task, title: "Draft", notes: "Keep me",
+                expectedETag: "e1", in: container.mainContext, client: client, keychain: credentials)
+        }
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        let methods = response == 2 ? ["GET", "PUT"] : ["GET"]
+        #expect(requests.map(\.method) == methods)
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(saved.title == "Master")
+        #expect(saved.etag == "e1")
+    }
+
+    @Test("A notes-only edit preserves the original title, and a changed occurrence needs a pull")
+    func seriesEditChecksRetainedOccurrence() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let original = Self.body(matchingSeries: true).replacingOccurrences(of: "SUMMARY:Master", with: "SUMMARY: Master ")
+        let (container, task, credentials, _) = try await editableSeries(host: host, body: original, title: " Master ")
+        let changed = original.replacingOccurrences(of: "SUMMARY:Exception", with: "SUMMARY:Server edit")
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 200, body: original, headers: ["ETag": "\"e1\""]),
+            .init(status: 204, body: ""),
+            .init(status: 200, body: changed, headers: ["ETag": "\"e2\""])
+        ])
+        let client = CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let reconciled = try await CalDAVSeriesEditor.save(task: task, title: " Master ", notes: "New notes",
+            expectedETag: "e1", in: container.mainContext, client: client, keychain: credentials)
+        #expect(!reconciled)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.map(\.method) == ["GET", "PUT", "GET"])
+        let put = try #require(requests.first { $0.method == "PUT" })
+        let body = String(decoding: put.body, as: UTF8.self)
+        #expect(body.contains("SUMMARY: Master \n"))
+        #expect(body.contains("DESCRIPTION:New notes\n"))
+        #expect(body.contains("SUMMARY:Exception\n"))
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(saved.etag == "e1")
+    }
+
+    private func editableSeries(host: String, body: String = Self.body(matchingSeries: true), title: String = "Master")
+        async throws -> (ModelContainer, TaskItem, KeychainManager, String) {
+        let (container, account, list, task) = try remoteFixture(host: host, known: false, dirty: false)
+        let context = container.mainContext
+        task.title = title
+        task.calDAVSeriesReadOnly = true
+        let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1", icsData: body), using: .init())
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        try SyncResourceState.observe(parsed, scope: scope, in: context)
+        try context.save()
+        let keychain = KeychainManager(service: "nowthis.series-tests." + UUID().uuidString)
+        try await keychain.save(password: "fixture", for: account.id)
+        return (container, task, keychain, body)
+    }
+
+    @Test("A single detached occurrence remains held", arguments: [false, true])
+    func standaloneOccurrenceRemainsHeld(calendarWrapped: Bool) throws {
+        let occurrence = "BEGIN:VTODO\nUID:series\nRECURRENCE-ID:20261111T120000Z\nSUMMARY:Exception\nEND:VTODO"
+        let body = calendarWrapped ? "BEGIN:VCALENDAR\n\(occurrence)\nEND:VCALENDAR" : occurrence
+        let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1", icsData: body), using: .init())
+        #expect(parsed.shape == .unsupported)
+        #expect(parsed.todo == nil)
+        #expect(parsed.originalBody == body)
     }
 
     @Test("Sibling components never become an editable first component", arguments: [false, true])
@@ -18,6 +171,33 @@ struct MultiVTODOResourceSafetyTests {
         let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1",
             icsData: Self.body(exceptionFirst: exceptionFirst)), using: .init())
         #expect(parsed.todo == nil)
+    }
+
+    @Test("Component names are case insensitive and never become non-task receipts")
+    func mixedCaseTodoIsImported() throws {
+        for end in ["VTODO", "vtodo"] {
+            let body = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:vtodo\nUID:series\nSUMMARY:Task\nEND:\(end)\nEND:VCALENDAR"
+            let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1", icsData: body), using: .init())
+            #expect(parsed.shape == .singleTask)
+            #expect(parsed.todo?.uid == "series")
+        }
+    }
+
+    @Test("Calendar extensions survive unrelated task edits")
+    func calendarExtensionsSurvive() throws {
+        let body = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Fixture//EN\nX-FIXTURE:calendar\nBEGIN:VTODO\nUID:series\nSUMMARY:Task\nEND:VTODO\nEND:VCALENDAR"
+        let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1", icsData: body), using: .init())
+        let todo = try #require(parsed.todo)
+        let output = ICalendarSerializer.serialize(uid: todo.uid, summary: "Edited", opaqueState: try VTODOOpaqueState(todo))
+        #expect(output.contains("X-FIXTURE:calendar"))
+    }
+
+    @Test("Calendar scheduling METHOD is held rather than rewritten")
+    func calendarMethodIsHeld() throws {
+        let body = "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VTODO\nUID:series\nSUMMARY:Task\nEND:VTODO\nEND:VCALENDAR"
+        let parsed = try SyncBodyValidation.parse(.init(href: "/one/series.ics", etag: "e1", icsData: body), using: .init())
+        #expect(parsed.shape == .unsupported)
+        #expect(parsed.originalBody == body)
     }
 
     @Test("A missing-UID sibling cannot disappear from shape admission")
@@ -107,6 +287,68 @@ struct MultiVTODOResourceSafetyTests {
         return (container, account, list, task)
     }
 
+    @Test("Malformed recurrence preserves the last good copy while a healthy sibling imports")
+    func engineHoldsMalformedRecurrence() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let (container, account, list, task) = try remoteFixture(host: host, dirty: false)
+        let lastGoodRule = "FREQ=MONTHLY;BYMONTHDAY=24"
+        task.recurrenceRule = lastGoodRule
+        try container.mainContext.save()
+        let malformed = "BEGIN:VTODO\nUID:series\nSUMMARY:Malformed replacement\nRRULE:FREQ=MONTHLY;BYMONTHDAY=,24;UNTIL=20261225T020000Z\nEND:VTODO"
+        let healthy = "BEGIN:VTODO\nUID:ordinary\nSUMMARY:Healthy task\nEND:VTODO"
+        let manifest = DAVSyncScenario.multistatus(DAVSyncScenario.prop("/one/series.ics", "<d:getetag>e2</d:getetag>")
+            + DAVSyncScenario.prop("/one/ordinary.ics", "<d:getetag>o1</d:getetag>"))
+        let bodies = DAVSyncScenario.multistatus(DAVSyncScenario.prop("/one/series.ics", "<d:getetag>e2</d:getetag><c:calendar-data>\(malformed)</c:calendar-data>")
+            + DAVSyncScenario.prop("/one/ordinary.ics", "<d:getetag>o1</d:getetag><c:calendar-data>\(healthy)</c:calendar-data>"))
+        try DAVSyncScenario.seedRecentCheckpoint(for: list, in: container, ctag: "c0")
+        let config = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"])
+            + [.init(body: manifest), .init(body: bodies)])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config, retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        _ = await engine.performFullSyncOutcome(accountID: account.id, serverBaseURL: "https://" + host,
+            credentials: .init(username: "fixture", password: "fixture"), modelContainer: container, reconcileNotifications: false)
+
+        let stored = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        let held = try #require(stored.first { $0.uid == "series" })
+        #expect(held.title == "Local edit")
+        #expect(held.etag == "e1")
+        #expect(held.recurrenceRule == lastGoodRule)
+        #expect(stored.contains { $0.uid == "ordinary" && $0.title == "Healthy task" })
+    }
+
+    @Test("A legacy invalid recurrence edit stays pending while a healthy sibling uploads")
+    func engineSkipsLegacyMalformedRecurrenceUpload() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let (container, account, list, task) = try remoteFixture(host: host)
+        let malformed = "FREQ=MONTHLY;BYMONTHDAY=,24;UNTIL=20261225T020000Z"
+        let valid = "FREQ=MONTHLY;BYMONTHDAY=24,-1;BYSETPOS=-1;UNTIL=20261225T020000Z"
+        task.recurrenceRule = malformed
+        let healthy = TaskItem(uid: "ordinary", title: "Healthy edit")
+        healthy.taskList = list
+        healthy.isLocalOnly = true
+        healthy.isDirty = true
+        healthy.recurrenceRule = valid
+        container.mainContext.insert(healthy)
+        try container.mainContext.save()
+        let acknowledgement = ScriptedDAVProtocol.Response(status: 204, body: "", headers: ["ETag": "accepted"])
+        let config = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"])
+            + [acknowledgement, acknowledgement])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config, retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        _ = await engine.performFullSyncOutcome(accountID: account.id, serverBaseURL: "https://" + host,
+            credentials: .init(username: "fixture", password: "fixture"), modelContainer: container, reconcileNotifications: false)
+
+        let writes = ScriptedDAVProtocol.requests(host: host).filter { $0.method == "PUT" }
+        #expect(writes.count == 1)
+        #expect(writes.contains {
+            ICalendarParser.unfoldLines(String(decoding: $0.body, as: UTF8.self)).contains("RRULE:" + valid)
+        })
+        let stored = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        let held = try #require(stored.first { $0.uid == "series" })
+        #expect(held.isDirty)
+        #expect(held.etag == "e1")
+        #expect(held.recurrenceRule == malformed)
+        #expect(stored.contains { $0.uid == "ordinary" && !$0.isDirty })
+    }
+
     @Test("412 refetch preserves unsupported body and dirty baseline without a second PUT", arguments: [false, true])
     func unsupportedConflict(exceptionFirst: Bool) async throws {
         let host = "shape-conflict-" + UUID().uuidString.lowercased() + ".invalid"
@@ -128,6 +370,157 @@ struct MultiVTODOResourceSafetyTests {
         #expect(writes.count == 1 && writes.first?.ifMatch == "\"e1\"")
         #expect(!ScriptedDAVProtocol.requests(host: host).contains { $0.method == "DELETE" })
         withExtendedLifetime(container) {}
+    }
+
+    enum UnsafeDeletionRevision: Sendable {
+        case changedUID, sameETag, weakETag, multipleTasks, missingETag, unquotedETag, malformedTask
+
+        var diagnosticCode: String {
+            switch self {
+            case .changedUID: "delete-recovery-changed-task-identity"
+            case .sameETag: "delete-recovery-unchanged-etag"
+            case .weakETag: "delete-recovery-weak-etag"
+            case .multipleTasks: "delete-recovery-unsupported-resource"
+            case .missingETag: "delete-recovery-missing-etag"
+            case .unquotedETag: "delete-recovery-invalid-etag"
+            case .malformedTask: "delete-recovery-invalid-task-data"
+            }
+        }
+
+        @MainActor
+        var response: ScriptedDAVProtocol.Response {
+            let uid = self == .changedUID ? "replacement" : "series"
+            let body = self == .multipleTasks ? MultiVTODOResourceSafetyTests.body() :
+                "BEGIN:VTODO\nUID:\(uid)\nSUMMARY:Remote edit\nEND:VTODO"
+            let headers: [String: String]
+            switch self {
+            case .sameETag: headers = ["ETag": "\"e1\""]
+            case .weakETag: headers = ["ETag": "W/\"e2\""]
+            case .missingETag: headers = [:]
+            case .unquotedETag: headers = ["ETag": "e2"]
+            default: headers = ["ETag": "\"e2\""]
+            }
+            return .init(body: self == .malformedTask ? "BEGIN:VCALENDAR\nSUMMARY:Private malformed data" : body,
+                         headers: headers)
+        }
+    }
+
+    @Test("Deletion conflict leaves the tombstone pending when the exact GET cannot authorize a retry",
+          arguments: [UnsafeDeletionRevision.changedUID, .sameETag, .weakETag, .multipleTasks,
+                      .missingETag, .unquotedETag, .malformedTask])
+    func unsafeDeletionConflict(revision: UnsafeDeletionRevision) async throws {
+        let host = "delete-conflict-" + UUID().uuidString.lowercased() + ".invalid"
+        let (container, account, list, task) = try remoteFixture(host: host, dirty: false)
+        let taskID = task.id
+        TaskListHelpers.markDeleted(task)
+        try container.mainContext.save()
+
+        let config = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"]) + [
+            .init(status: 412, body: "", headers: ["ETag": "\"header-only\""]),
+            revision.response,
+            .init(status: 204, body: "")
+        ])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        let log = SyncLog()
+        let outcome = await SyncLog.$current.withValue(log) {
+            await engine.performFullSyncOutcome(accountID: account.id, serverBaseURL: account.serverBaseURL,
+                credentials: .init(username: "fixture", password: "fixture"), modelContainer: container,
+                reconcileNotifications: false)
+        }
+
+        #expect(outcome.status == .partial)
+        let failure = try #require(outcome.failures.first)
+        let report = failure.supportReport()
+        let trace = log.report()
+        #expect(report.contains("stage=task-deletion-recovery\nmethod=DELETE\nhttp=412\nreason=\(revision.diagnosticCode)"))
+        #expect(trace.contains("sync-error category=unknown reason=\(revision.diagnosticCode)"))
+        for privateValue in [host, "/one/series.ics", "header-only", "\"e1\"", "\"e2\"",
+                             "Remote edit", "Local edit", "Private malformed data"] {
+            #expect(!report.contains(privateValue) && !trace.contains(privateValue))
+        }
+
+        let operations = ScriptedDAVProtocol.requests(host: host).filter { ["GET", "PUT", "DELETE"].contains($0.method) }
+        #expect(operations.map(\.method) == ["DELETE", "GET"])
+        #expect(operations.map(\.path) == ["/one/series.ics", "/one/series.ics"])
+        #expect(operations.first?.ifMatch == "\"e1\"")
+
+        let rows = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        try #require(rows.count == 1)
+        let stored = try #require(rows.first)
+        #expect(stored.id == taskID && stored.uid == "series" && stored.title == "Local edit")
+        #expect(stored.isDeletedLocally && stored.isDirty)
+        #expect(stored.taskList?.id == list.id && stored.remoteHref == "/one/series.ics" && stored.etag == "e1")
+    }
+
+    @Test("A delayed conflict GET cannot overwrite a newer observation of the same resource")
+    func staleDeletionConflictObservation() throws {
+        let (container, _, list, task) = try remoteFixture(host: "stale-delete-observation.invalid", dirty: false)
+        let taskID = task.id
+        let href = "/one/series.ics"
+        let context = container.mainContext
+        TaskListHelpers.markDeleted(task)
+        try context.save()
+        let snapshot = try #require(try SyncPushAcknowledgement.deletionSnapshot(taskID: taskID, container: container))
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let later = try SyncBodyValidation.parse(.init(href: href, etag: "e3",
+            icsData: "BEGIN:VTODO\nUID:series\nSUMMARY:Later observation\nEND:VTODO"), using: .init())
+        try SyncResourceState.observe(later, scope: scope, in: context)
+        try context.save()
+
+        let delayed = try SyncBodyValidation.parse(.init(href: href, etag: "e2",
+            icsData: "BEGIN:VTODO\nUID:series\nSUMMARY:Delayed conflict response\nEND:VTODO"), using: .init())
+        _ = try SyncPushAcknowledgement.resolveDeletionConflict(snapshot, resource: delayed,
+            syncWindowMonths: 0, container: container)
+
+        let fresh = ModelContext(container)
+        let stored = try #require(try fresh.fetch(FetchDescriptor<TaskItem>()).first { $0.id == taskID })
+        #expect(stored.isDeletedLocally && stored.isDirty)
+        #expect(stored.title == "Local edit" && stored.etag == "e1")
+        let observation = try #require(try SyncResourceState.read(scope: scope, href: href, in: fresh))
+        #expect(observation.etag == "e3" && observation.uid == "series")
+    }
+
+    @Test("Restoring a task while conflict GET is pending prevents the second DELETE")
+    func restoreDuringDeletionConflict() async throws {
+        let host = "delete-restore-" + UUID().uuidString.lowercased() + ".invalid"
+        let (container, account, list, task) = try remoteFixture(host: host, dirty: false)
+        let taskID = task.id
+        TaskListHelpers.markDeleted(task)
+        try container.mainContext.save()
+
+        let gate = ScriptedDAVProtocol.Gate()
+        defer { gate.release() }
+        let config = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"]) + [
+            .init(status: 412, body: ""),
+            .init(body: "BEGIN:VTODO\nUID:series\nSUMMARY:Remote edit\nEND:VTODO", headers: ["ETag": "\"e2\""], gate: gate),
+            .init(status: 204, body: "")
+        ])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        let operation = Task {
+            await engine.performFullSyncOutcome(accountID: account.id, serverBaseURL: account.serverBaseURL,
+                credentials: .init(username: "fixture", password: "fixture"), modelContainer: container,
+                reconcileNotifications: false)
+        }
+        for _ in 0..<500 {
+            if ScriptedDAVProtocol.requests(host: host).contains(where: { $0.method == "GET" }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(ScriptedDAVProtocol.requests(host: host).contains {
+            $0.method == "GET" && $0.path == "/one/series.ics"
+        })
+        task.isDeletedLocally = false
+        task.title = "Restored local edit"
+        try container.mainContext.save()
+        gate.release()
+        _ = await operation.value
+
+        let operations = ScriptedDAVProtocol.requests(host: host).filter { ["GET", "PUT", "DELETE"].contains($0.method) }
+        #expect(operations.map(\.method) == ["DELETE", "GET"])
+        let stored = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first { $0.id == taskID })
+        #expect(!stored.isDeletedLocally && stored.title == "Restored local edit")
+        #expect(stored.taskList?.id == list.id && stored.remoteHref == "/one/series.ics" && stored.etag == "e1")
     }
 
     @Test("Clean legacy same-ETag move hold fetches through CTag and token shortcuts", arguments: [false, true])
@@ -632,7 +1025,8 @@ struct MultiVTODOResourceSafetyTests {
         let retry = SyncEngine(calDAVClient: CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
         let outcome = await retry.performBackgroundSyncOutcome(accountID: account.id, serverBaseURL: account.serverBaseURL,
             credentials: .init(username: "fixture", password: "fixture"), modelContainer: container, reconcileNotifications: false)
-        #expect(outcome.status == .completed)
+        #expect(outcome.status == .partial)
+        #expect(outcome.failures.contains { $0.diagnosticReason?.code == "held-unsupported-resource" })
         #expect(try SyncImportCheckpoint.read(id: key, scope: scope, in: ModelContext(container))?.token == "final")
         let report = try #require(ScriptedDAVProtocol.requests(host: host).first { $0.method == "REPORT" })
         #expect(String(decoding: report.body, as: UTF8.self).contains("<d:sync-token>" + (failSave ? "old" : "page1") + "</d:sync-token>"))

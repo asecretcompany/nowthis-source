@@ -10,6 +10,29 @@ enum AccountSetupHelper {
     static func shouldShowLoginSections(serverURL: String) -> Bool {
         ServerURLValidator.validate(serverURL).isValid
     }
+
+    static func canConnectCalDAV(serverURL: String, username: String, password: String, isConnecting: Bool) -> Bool {
+        guard !isConnecting,
+              (try? CalDAVServerAddress.parse(serverURL)) != nil else { return false }
+        return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
+
+    static func calDAVDraftMatches(
+        serverURL: String, username: String, password: String,
+        verifiedServerURL: String, verifiedUsername: String, verifiedPassword: String
+    ) -> Bool {
+        sameUTF8Bytes(serverURL, verifiedServerURL)
+            && sameUTF8Bytes(username, verifiedUsername)
+            && sameUTF8Bytes(password, verifiedPassword)
+    }
+
+    static func sameCalDAVPasswordBytes(_ password: String, verifiedBytes: Data) -> Bool {
+        Data(password.utf8).elementsEqual(verifiedBytes)
+    }
+
+    private static func sameUTF8Bytes(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
 }
 
 /// Routes the completed account write to the owning form.

@@ -24,6 +24,8 @@ final class OnboardingCardJourneysTests: XCTestCase {
         XCTAssertEqual(window.frame.size, CGSize(width: 466, height: 678))
         welcome.tap()
         XCTAssertTrue(app.navigationBars["Choose Mode"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["accountChoice.caldav"].exists,
+                      "The manual CalDAV account choice must be available during onboarding.")
 
         let markers = URL.documentsDirectory.appending(path: "DuoOnboarding-\(runID.uuidString)")
         try FileManager.default.createDirectory(at: markers, withIntermediateDirectories: true)

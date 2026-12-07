@@ -7,6 +7,36 @@ import Testing
 struct TaskWriteEligibilityTests {
     private typealias Refusal = TaskWriteEligibility.Refusal
 
+    @Test("A committed series flag protects stale task IDs and ancestor deletions")
+    func readOnlySeriesWriteSet() throws {
+        try withStore { container in
+            let owner = container.mainContext
+            let parent = TaskItem(title: "Parent")
+            let series = TaskItem(title: "Recurring child")
+            owner.insert(parent)
+            owner.insert(series)
+            series.parentTask = parent
+            try owner.save()
+            let id = series.id
+            let policy = TaskWriteEligibility(writingIn: owner)
+            #expect(try policy.task(.id(id)) === series)
+
+            let importer = ModelContext(container)
+            let imported = try #require(importer.fetch(FetchDescriptor<TaskItem>(predicate: #Predicate {
+                $0.id == id
+            })).first)
+            imported.calDAVSeriesReadOnly = true
+            try importer.save()
+
+            #expect(throws: Refusal.seriesReadOnly) { try policy.tasks([parent, series]) }
+            #expect(throws: Refusal.seriesReadOnly) { _ = try policy.task(.id(id)) }
+            #expect(throws: Refusal.seriesReadOnly) {
+                _ = try policy.deletionSubtree(root: parent, proposed: [parent, series])
+            }
+            #expect(try policy.task(.retained(parent)) === parent)
+        }
+    }
+
     @Test("Committed privilege changes take effect without losing either pending edit")
     func freshPrivilege() throws {
         try withStore { container in

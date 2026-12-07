@@ -79,7 +79,7 @@ struct SelectListsIntent: WidgetConfigurationIntent {
         while tasks.count < limit {
             let page = try context.fetch(descriptor)
             onCandidatePage?(page.count)
-            for task in page where task.status != .completed {
+            for task in page where task.status != .completed && !task.isCalDAVSeriesReadOnly {
                 guard let due = task.dueDate else { continue }
                 let today = DueDateHelper.isOnDay(due, isDateOnly: task.isDueDateOnly,
                                                  sameAs: now, regionCalendar: calendar)

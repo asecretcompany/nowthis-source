@@ -52,8 +52,8 @@ settings:
     # on a monthly release cadence. VersionSchemeGuardTests asserts the format and ties
     # it to RELEASE_NOTES.md's top heading. The build number is a single counter and
     # does not restart — TestFlight orders builds by it.
-    MARKETING_VERSION: "26.11"
-    CURRENT_PROJECT_VERSION: "24"
+    MARKETING_VERSION: "26.12"
+    CURRENT_PROJECT_VERSION: "8"
     # String extraction. All four live here, at the project level, so a target cannot be added
     # without them — NowThisWatch and NowThisWatchWidget previously had none, and every watch
     # string would have shipped English in all five languages with a green build.
@@ -71,6 +71,16 @@ targets:
     sources:
       - path: NowThis
         excludes:
+          - Services/PersonalQuickActionStore.swift
+          - Services/CompactTaskRows.swift
+          - Sync/SyncLog.swift
+          - Sync/SyncStoreWriteAdmission.swift
+          - Views/Settings/CompactTaskRowsView.swift
+          - Views/Tasks/CompactTaskRowContent.swift
+          - Views/Settings/PersonalQuickActionsView.swift
+          - Services/TaskBatchEditor.swift
+          - Calendar/CalendarAgendaReader.swift
+          - Intents/OpenNewTaskIntent.swift
           - "**/.DS_Store"
           - Calendar/AppleCalendarStore.swift
           - Calendar/AppleCalendarOwnership.swift
@@ -79,12 +89,24 @@ targets:
           - Models/CalendarMirrorState.swift
           - Calendar/CalendarMirrorCoordinator.swift
           - Utilities/AppleCalendarProbe.swift
+          - Utilities/CalDAVServerAddress.swift
+          - Views/Settings/CalDAVAccountSetupView.swift
           - Views/Calendar/CalendarTaskRescheduling.swift
           - Theme/ContentModePickerStyle.swift
           - Widgets/WidgetDisplayPolicy.swift
           - Intents/TaskEntity.swift
           - Intents/TaskEntity+Spotlight.swift
           - Intents/TaskListEntity.swift
+      - path: NowThis/Services/PersonalQuickActionStore.swift
+      - path: NowThis/Services/CompactTaskRows.swift
+      - path: NowThis/Sync/SyncLog.swift
+      - path: NowThis/Sync/SyncStoreWriteAdmission.swift
+      - path: NowThis/Views/Settings/CompactTaskRowsView.swift
+      - path: NowThis/Views/Tasks/CompactTaskRowContent.swift
+      - path: NowThis/Views/Settings/PersonalQuickActionsView.swift
+      - path: NowThis/Services/TaskBatchEditor.swift
+      - path: NowThis/Calendar/CalendarAgendaReader.swift
+      - path: NowThis/Intents/OpenNewTaskIntent.swift
       - path: NowThis/Calendar/AppleCalendarStore.swift
       - path: NowThis/Calendar/AppleCalendarOwnership.swift
       - path: NowThis/Calendar/NextcloudCalendarReceipts.swift
@@ -92,6 +114,8 @@ targets:
       - path: NowThis/Models/CalendarMirrorState.swift
       - path: NowThis/Calendar/CalendarMirrorCoordinator.swift
       - path: NowThis/Utilities/AppleCalendarProbe.swift
+      - path: NowThis/Utilities/CalDAVServerAddress.swift
+      - path: NowThis/Views/Settings/CalDAVAccountSetupView.swift
       - path: NowThis/Views/Calendar/CalendarTaskRescheduling.swift
       - path: NowThis/Theme/ContentModePickerStyle.swift
       - path: NowThis/Widgets/WidgetDisplayPolicy.swift
@@ -129,6 +153,10 @@ targets:
     sources:
       - path: NowThisTests
         excludes:
+          - Services/PersonalQuickActionTests.swift
+          - Services/CompactTaskRowsTests.swift
+          - Services/TaskBatchEditorTests.swift
+          - Calendar/CalendarAgendaReaderTests.swift
           - Calendar/AppleCalendarOwnershipTests.swift
           - Calendar/NextcloudCalendarTransportTests.swift
           - Calendar/CalendarMirrorLifecycleTests.swift
@@ -141,6 +169,10 @@ targets:
           - Intents/TaskEntityMetadataTests.swift
           - Spotlight/SpotlightEntityLinkTests.swift
           - "**/.DS_Store"
+      - path: NowThisTests/Services/PersonalQuickActionTests.swift
+      - path: NowThisTests/Services/CompactTaskRowsTests.swift
+      - path: NowThisTests/Services/TaskBatchEditorTests.swift
+      - path: NowThisTests/Calendar/CalendarAgendaReaderTests.swift
       - path: NowThisTests/Calendar/AppleCalendarOwnershipTests.swift
       - path: NowThisTests/Calendar/NextcloudCalendarTransportTests.swift
       - path: NowThisTests/Calendar/CalendarMirrorLifecycleTests.swift
@@ -177,8 +209,14 @@ targets:
     sources:
       - path: NowThisUITests
         excludes:
+          - TaskBatchEditingJourneysTests.swift
+          - TaskCaptureJourneysTests.swift
+          - PersonalQuickActionJourneysTests.swift
           - ContentModePickerJourneysTests.swift
           - OnboardingCardJourneysTests.swift
+      - path: NowThisUITests/TaskBatchEditingJourneysTests.swift
+      - path: NowThisUITests/TaskCaptureJourneysTests.swift
+      - path: NowThisUITests/PersonalQuickActionJourneysTests.swift
       - path: NowThisUITests/ContentModePickerJourneysTests.swift
       - path: NowThisUITests/OnboardingCardJourneysTests.swift
     settings:
@@ -200,12 +238,15 @@ targets:
     sources:
       - path: NowThisWidget
         excludes:
+          - NewTaskControl.swift
           - PortraitTaskWidgetView.swift
           - "**/.DS_Store"
+      - path: NowThisWidget/NewTaskControl.swift
       - path: NowThisWidget/PortraitTaskWidgetView.swift
       - path: NowThis/Models
       - path: NowThis/App/AppConstants.swift
       - path: NowThis/Intents/CompleteTaskIntent.swift
+      - path: NowThis/Intents/OpenNewTaskIntent.swift
       - path: NowThis/Intents/TaskEntity.swift
       - path: NowThis/Intents/WidgetConfigurationIntent.swift
       - path: NowThis/Widgets/WidgetDisplayPolicy.swift
@@ -230,6 +271,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.asecretcompany.nowthis.widget
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NOWTHIS_WIDGET_EXTENSION"
         INFOPLIST_FILE: NowThisWidget/Info.plist
         # Inherits GENERATE_INFOPLIST_FILE: "YES" from settings.base, exactly as NowThis and
         # NowThisWatch do. This target used to override it to "NO", and the generated keys it

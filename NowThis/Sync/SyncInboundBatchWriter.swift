@@ -20,10 +20,11 @@ final class SyncInboundBatchWriter {
     private var hierarchyNeedsResolution: Bool
     private var checkedDurableHierarchyWork = false
     private let checkpointID: String?
+    private let holdID: String?
     private let mainSaveRevision: SyncMainSaveRevision
     private let save: @MainActor @Sendable (ModelContext) throws -> Void
     init(container: ModelContainer, listID: String, expectedAccountID: String? = nil,
-         checkpointID: String? = nil, needsParentResolution: Bool = false,
+         checkpointID: String? = nil, holdID: String? = nil, needsParentResolution: Bool = false,
          photoScope: TaskPhotoOwnership.Scope? = nil,
          save: @escaping @MainActor @Sendable (ModelContext) throws -> Void = { try $0.save() }) {
         self.container = container; self.listID = listID; self.save = save
@@ -39,12 +40,13 @@ final class SyncInboundBatchWriter {
         }
         self.planner = SyncInboundPlanner(container: container, listID: listID)
         self.checkpointID = checkpointID
+        self.holdID = holdID
         self.hierarchyNeedsResolution = needsParentResolution
         self.mainSaveRevision = SyncMainSaveRevision(context: container.mainContext)
     }
 
     func apply(_ resources: [ParsedRemoteTask], months: Int = 0, repairCategories: Bool = false) throws -> SyncBatchCommit? {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
+        let section = try SyncStoreWriteAdmission.begin()
         defer { section?.end() }
         try Task.checkCancellation()
         precondition(resources.count <= 100)
@@ -65,6 +67,9 @@ final class SyncInboundBatchWriter {
                 guard !pending.contains(where: { ($0 as? SyncMetadata)?.id == key }) else { throw SyncResourceState.Hold.needsRevalidation }
             }
             try SyncResourceState.observe(resources, scope: photoScope, in: context)
+        }
+        if let holdID {
+            try SyncImportCheckpoint.updateHolds(resources, id: holdID, in: context)
         }
         let uids = resources.compactMap { $0.todo?.uid }
         let id = listID
@@ -99,11 +104,11 @@ final class SyncInboundBatchWriter {
     /// Planning scans committed values off main. Each transaction rechecks live state,
     /// yields between at most 100 actions, and announces its save before continuing.
     @discardableResult
-    func reconcileManifest(_ resources: [CalDAVClient.RemoteResource],
+    func reconcileManifest(_ resources: [CalDAVClient.RemoteResource], confirmMissing: SyncInboundPlanner.ConfirmMissing? = nil,
         onCommit: (@Sendable (SyncBatchCommit) async -> Void)? = nil) async throws -> SyncBatchCommit? {
-        guard !resources.isEmpty else { return nil }
+        guard !resources.isEmpty || confirmMissing != nil else { return nil }
         let candidates = try await planner.deletionCandidates(manifest: resources, explicitHrefs: nil,
-            protectedUIDs: try pendingProtection().uids, resourceScope: expectedResourceScope)
+            protectedUIDs: try pendingProtection().uids, resourceScope: expectedResourceScope, confirmMissing: confirmMissing)
         return try await delete(candidates, onCommit: onCommit)
     }
 
@@ -151,7 +156,7 @@ final class SyncInboundBatchWriter {
             if replan || revision != mainSaveRevision.value { continue }
             if !deferred {
                 if let checkpointID {
-                    try BackgroundRunBudget.protectingCurrent {
+                    try SyncStoreWriteAdmission.protecting {
                         let context = freshContext()
                         guard try list(in: context) != nil else { throw CancellationError() }
                         try SyncImportCheckpoint.clearHierarchyPending(id: checkpointID, in: context)
@@ -179,7 +184,7 @@ final class SyncInboundBatchWriter {
     }
 
     private func deleteBatch(_ candidates: [SyncInboundPlanner.DeleteCandidate]) throws -> SyncBatchCommit? {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
+        let section = try SyncStoreWriteAdmission.begin()
         defer { section?.end() }
         try Task.checkCancellation()
         let context = freshContext()
@@ -192,6 +197,7 @@ final class SyncInboundBatchWriter {
         for candidate in candidates {
             guard let task = byID[candidate.taskID], !protected.contains(task.id),
                   task.taskList?.id == candidate.expectedListID, task.remoteHref == candidate.expectedHref,
+                  task.uid == candidate.uid, task.etag == candidate.expectedETag,
                   !task.isDirty, !task.isDeletedLocally,
                   !(task.isLocalOnly && task.etag == nil),
                   // A newly inserted or edited descendant after planning must never cascade.
@@ -205,7 +211,7 @@ final class SyncInboundBatchWriter {
     }
 
     private func applyParents(_ edits: [SyncInboundPlanner.ParentEdit]) throws -> (commit: SyncBatchCommit?, deferred: Bool) {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
+        let section = try SyncStoreWriteAdmission.begin()
         defer { section?.end() }
         try Task.checkCancellation()
         let context = freshContext()
@@ -293,7 +299,13 @@ final class SyncInboundBatchWriter {
         defer { PerformanceTrace.end("ImportSave", interval) }
         try CalendarMirrorState.enqueueTaskChanges(in: context)
         ReminderSchedulingJournal.enqueueTaskChanges(in: context)
-        try save(context)
+        do {
+            try save(context)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SyncError.persistenceError(error)
+        }
         CalendarMirrorState.publishCommit(in: context.container,
                                           includesTaskChanges: !change.changedIDs.isEmpty || !change.deletedIDs.isEmpty)
         guard !change.changedIDs.isEmpty || !change.deletedIDs.isEmpty else { return nil }

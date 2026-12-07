@@ -4,6 +4,75 @@ import SwiftData
 @testable import NowThis
 
 @Suite(.serialized) struct CalDAVDiscoveryIdentityTests {
+    @Test func genericCollectionAtNextcloudTrashPathKeepsLiveIdentity() async throws {
+        let host = "generic-live-trashbin-" + UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let home = "/remote.php/dav/trashbin/"
+        let path = home + "tasks/"
+        let dav = CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: [
+            .init(body: DAVSyncScenario.multistatus(DAVSyncScenario.prop("/dav/",
+                "<c:calendar-home-set><d:href>\(home)</d:href></c:calendar-home-set>"))),
+            .init(body: DAVSyncScenario.multistatus(DAVSyncScenario.prop(home, "<d:resourcetype><d:collection/></d:resourcetype>")
+                + DAVSyncScenario.prop(path, """
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+                """)))
+        ]), retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let result = try await CalDAVDiscovery(client: dav).discover(
+            address: CalDAVServerAddress.parse(base + "/dav/"), credentials: .init(username: "person", password: "secret"))
+        let calendars = try CalDAVDiscovery.preservingStorageIdentities(
+            result.calendars, existingHrefs: [path], baseURL: base)
+        #expect(calendars.live.map(\.href) == [path])
+        #expect(calendars.live.first?.isTrashed == false)
+        #expect(calendars.trashed.isEmpty)
+    }
+
+    @Test("An incomplete generic DAV home leaves its stored list and edits intact", arguments: [false, true])
+    @MainActor func failedGenericHomeDiscoveryPreservesLocalEdits(background: Bool) async throws {
+        let host = "generic-incomplete-home-" + UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let endpoint = base + "/dav/"
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        let account = ServerAccount(displayName: "Personal", serverBaseURL: endpoint, username: "person", mode: .caldav)
+        account.calDAVIdentityURL = base + "/home/"
+        let list = TaskList(id: "kept", serverURL: base + "/home/tasks/", name: "Tasks", colorHex: "#007AFF")
+        list.account = account
+        let task = TaskItem(uid: "pending", title: "Unsynced edit")
+        task.taskList = list
+        task.isDirty = true
+        context.insert(account)
+        context.insert(list)
+        context.insert(task)
+        try context.save()
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(body: DAVSyncScenario.multistatus(DAVSyncScenario.prop("/dav/",
+                "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))),
+            .init(body: DAVSyncScenario.multistatus(DAVSyncScenario.prop("/home/tasks/", """
+                <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+                <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+                """)))
+        ])
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: configuration,
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0)))
+        let credentials = CalDAVClient.Credentials(username: "person", password: "secret")
+        let outcome: SyncOutcome
+        if background {
+            outcome = await engine.performBackgroundSyncOutcome(accountID: account.id, serverBaseURL: endpoint,
+                credentials: credentials, modelContainer: container, reconcileNotifications: false)
+        } else {
+            outcome = await engine.performFullSyncOutcome(accountID: account.id, serverBaseURL: endpoint,
+                credentials: credentials, modelContainer: container, reconcileNotifications: false)
+        }
+        #expect(outcome.status != .completed)
+        let stored = ModelContext(container)
+        #expect(try stored.fetch(FetchDescriptor<TaskList>()).map(\.id) == ["kept"])
+        let pending = try #require(stored.fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(pending.title == "Unsynced edit")
+        #expect(pending.isDirty)
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == ["PROPFIND", "PROPFIND"])
+    }
+
     @Test func equivalentAbsoluteAndRootRelativeKeepStorageIdentity() throws {
         let url = try #require(URL(string: "https://example.test/remote.php/dav/calendars/u/tasks/"))
         let address = DAVDiscoveryAddress(rawHref: url.absoluteString, requestURL: url)

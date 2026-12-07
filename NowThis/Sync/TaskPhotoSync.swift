@@ -175,7 +175,7 @@ actor TaskPhotoSync {
     private static func snapshot(listID: String, container: ModelContainer) throws -> List? {
         let context = ModelContext(container); context.autosaveEnabled = false
         guard let list = try context.fetch(FetchDescriptor<TaskList>(predicate: #Predicate { $0.id == listID })).first,
-              let account = list.account, account.mode != .vault else { return nil }
+              let account = list.account, account.mode.supportsNextcloudServices else { return nil }
         let key = folderKey(accountID: account.id, listID: listID)
         let known = try context.fetch(FetchDescriptor<SyncMetadata>(predicate: #Predicate { $0.id == key })).first?.syncToken
         let originals = FetchDescriptor<TaskPhoto>(predicate: #Predicate { $0.originalRequested })
@@ -258,7 +258,7 @@ actor TaskPhotoSync {
         if payloadChanged {
             stored.pendingOperation = "add"; storedTask.isDirty = true; storedTask.lastModifiedDate = Date()
         }
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return storedTask.id
     }
 
@@ -271,7 +271,8 @@ actor TaskPhotoSync {
             ?? SyncMetadata(id: key, collectionPath: "")
         if row.modelContext == nil { context.insert(row) }
         guard row.syncToken != folder.fileID else { return }
-        row.syncToken = folder.fileID; try context.save()
+        row.syncToken = folder.fileID
+        try SyncStoreWriteAdmission.protecting { try context.save() }
     }
 
     private static func folderKey(accountID: String, listID: String) -> String { "taskPhotoFolder:" + accountID + ":" + listID }

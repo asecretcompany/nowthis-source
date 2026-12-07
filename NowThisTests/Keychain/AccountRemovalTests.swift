@@ -13,6 +13,42 @@ struct AccountRemovalTests {
         var errorDescription: String? { "Injected credential deletion failure" }
     }
 
+    @Test("Removing a CalDAV account rescues its unsynced draft and deletes only its credential")
+    func genericAccountRemovalRescuesDraft() async throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        let keychain = TestAccountKeychain()
+        let manager = AccountManager(modelContext: context, keychainManager: keychain.manager)
+        let endpoint = try #require(URL(string: "https://example.invalid/dav/"))
+        let home = try #require(URL(string: "https://example.invalid/home/"))
+        let account = try await manager.addCalDAVAccount(displayName: "Leaving", serverURL: endpoint,
+            username: "shared", password: "leaving-password",
+            discovery: .init(principalURL: nil, calendarHomeURL: home,
+                             calendars: .init(live: [], trashed: []), collectionAddresses: []))
+        let remaining = try await manager.addNextcloudAccount(displayName: "Staying",
+            serverURL: "https://example.invalid", username: "shared", password: "staying-password")
+        let firstID = account.id
+        let secondID = remaining.id
+        let list = TaskList(serverURL: "/home/tasks/", name: "Leaving list", colorHex: "#007AFF")
+        list.account = account
+        let draft = TaskItem(title: "Never synced")
+        draft.taskList = list
+        context.insert(list)
+        context.insert(draft)
+        try context.save()
+        let draftID = draft.id
+
+        try await manager.removeAccount(accountID: firstID)
+
+        #expect(try await keychain.manager.retrieve(for: firstID) == nil)
+        #expect(try await manager.getCredentials(for: secondID)?.password == "staying-password")
+        let fresh = ModelContext(container)
+        #expect(try !fresh.fetch(FetchDescriptor<ServerAccount>()).contains { $0.id == firstID })
+        let rescuedDraft = try #require(fresh.fetch(FetchDescriptor<TaskItem>()).first { $0.id == draftID })
+        #expect(rescuedDraft.taskList?.isRecoveryList == true)
+        #expect(rescuedDraft.taskList?.account?.mode == .vault)
+    }
+
     @Test("Overlapping removals serialize their rescue and deletion steps", arguments: [false, true])
     func overlappingRemovalsSerialize(sameAccount: Bool) async throws {
         let container = try DAVSyncScenario.container()

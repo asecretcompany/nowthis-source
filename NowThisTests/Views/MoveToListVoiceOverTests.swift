@@ -41,4 +41,17 @@ struct MoveToListVoiceOverTests {
             Add it inside `.accessibilityActions { }`, shown only when `MoveDestinations.canMove` is true.
             """)
     }
+
+    @Test("Personal quick actions are available as VoiceOver actions on rows and cards")
+    func quickActionsAreAvailableOnBothSurfaces() throws {
+        let root = try LocalizationCatalogFixture.repositoryRoot()
+        for file in Self.surfaces {
+            let source = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            let code = SwiftSourceScanner.strippingComments(source)
+            let blocks = code.components(separatedBy: ".accessibilityActions {").dropFirst()
+                .map { $0.components(separatedBy: "\n        .").first ?? $0 }
+            #expect(blocks.contains { $0.contains("PersonalQuickActionButtons(") },
+                    "\(file) must expose the same quick-action buttons to VoiceOver as its context menu.")
+        }
+    }
 }

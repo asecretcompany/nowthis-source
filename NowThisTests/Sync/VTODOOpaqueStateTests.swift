@@ -29,6 +29,139 @@ struct VTODOOpaqueStateTests {
         return (task, list)
     }
 
+    @Test func unrelatedEditPreservesFloatingDue() throws {
+        let c = try container(); let (task, _) = try fixture(c)
+        let raw = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:opaque\nSUMMARY:Imported\nDUE:20301030T140501\nEND:VTODO\nEND:VCALENDAR"
+        let todo = try #require(try ICalendarParser.parseSingleVTODO(from: raw))
+        try SyncImportStore(context: c.mainContext).applyFields(todo, to: task)
+        task.title = "Edited"; task.isDirty = true
+        let snapshot = try SyncPushSnapshot(task: task, calendarPath: "/one/")
+        #expect(snapshot.payload.contains("DUE:20301030T140501\r\n"))
+    }
+
+    @Test func customTimezoneSurvivesAnUnrelatedEditAndUsesItsOffset() throws {
+        let raw = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        BEGIN:VTIMEZONE
+        TZID:Custom/Office
+        BEGIN:STANDARD
+        DTSTART:19700101T000000
+        TZOFFSETFROM:+0230
+        TZOFFSETTO:+0230
+        END:STANDARD
+        END:VTIMEZONE
+        BEGIN:VTODO
+        UID:opaque
+        SUMMARY:Imported
+        DUE;TZID=Custom/Office:20301030T140501
+        END:VTODO
+        END:VCALENDAR
+        """
+        let todo = try #require(try ICalendarParser.parseSingleVTODO(from: raw))
+        #expect(todo.dueDate == ICalendarParser.parseDate("20301030T113501Z"))
+        let c = try container(); let (task, _) = try fixture(c)
+        try SyncImportStore(context: c.mainContext).applyFields(todo, to: task)
+        task.title = "Edited"
+        let payload = try SyncPushSnapshot(task: task, calendarPath: "/one/").payload
+        #expect(payload.contains("TZID:Custom/Office"))
+        #expect(payload.contains("DUE;TZID=Custom/Office:20301030T140501"))
+        task.dueDate = ICalendarParser.parseDate("20301201T200501Z")
+        let edited = try SyncPushSnapshot(task: task, calendarPath: "/one/").payload
+        #expect(edited.contains("DUE:20301201T200501Z"))
+        #expect(!edited.contains("DUE;TZID=Custom/Office"))
+        task.dueDate = nil
+        #expect(!((try SyncPushSnapshot(task: task, calendarPath: "/one/").payload).contains("DUE:")))
+    }
+
+    @Test func seasonalTimezoneIsPreservedAndUnknownSeasonalZoneIsHeld() throws {
+        let raw = """
+        BEGIN:VCALENDAR
+        VERSION:2.0
+        BEGIN:VTIMEZONE
+        TZID:America/New_York
+        BEGIN:STANDARD
+        DTSTART:19701101T020000
+        TZOFFSETFROM:-0400
+        TZOFFSETTO:-0500
+        RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU
+        END:STANDARD
+        BEGIN:DAYLIGHT
+        DTSTART:19700308T020000
+        TZOFFSETFROM:-0500
+        TZOFFSETTO:-0400
+        RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU
+        END:DAYLIGHT
+        END:VTIMEZONE
+        BEGIN:VTODO
+        UID:opaque
+        SUMMARY:Imported
+        DUE;TZID=America/New_York:20301030T140501
+        END:VTODO
+        END:VCALENDAR
+        """
+        let todo = try #require(try ICalendarParser.parseSingleVTODO(from: raw))
+        #expect(todo.dueDate == ICalendarParser.parseDate("20301030T180501Z"))
+        let c = try container(); let (task, _) = try fixture(c)
+        try SyncImportStore(context: c.mainContext).applyFields(todo, to: task)
+        task.title = "Edited"
+        let payload = try SyncPushSnapshot(task: task, calendarPath: "/one/").payload
+        #expect(payload.contains("DUE;TZID=America/New_York:20301030T140501"))
+        #expect(payload.contains("BEGIN:STANDARD"))
+        #expect(payload.contains("BEGIN:DAYLIGHT"))
+        #expect(payload.contains("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU"))
+        let unknown = raw.replacingOccurrences(of: "America/New_York", with: "Custom/Seasonal")
+        #expect(throws: VTODOOpaqueState.StateError.unsupportedTimeZone) {
+            try ICalendarParser.parseSingleVTODO(from: unknown)
+        }
+    }
+
+    @Test func floatingDueWithNewTimedStartKeepsStartOnDeviceAcrossPull() throws {
+        let c = try container(); let (task, _) = try fixture(c)
+        let raw = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:opaque\nSUMMARY:Imported\nDUE:20301030T140501\nEND:VTODO\nEND:VCALENDAR"
+        let todo = try #require(try ICalendarParser.parseSingleVTODO(from: raw))
+        try SyncImportStore(context: c.mainContext).applyFields(todo, to: task)
+        task.startDate = try #require(task.dueDate?.addingTimeInterval(-3600))
+        let start = task.startDate
+        let payload = try SyncPushSnapshot(task: task, calendarPath: "/one/").payload
+        #expect(payload.contains("DUE:20301030T140501"))
+        #expect(!payload.contains("DTSTART"))
+        try SyncImportStore(context: c.mainContext).applyFields(todo, to: task)
+        #expect(task.startDate == start)
+    }
+
+    @Test(arguments: [true, false])
+    func legacyDateBaselineRequiresTheSameETag(exact: Bool) throws {
+        let c = try container(); let (task, list) = try fixture(c)
+        var legacy = try #require(try VTODOOpaqueState.load(taskID: task.id, in: c.mainContext))
+        legacy.dateBaseline = nil
+        try legacy.store(taskID: task.id, in: c.mainContext)
+        task.title = "Local edit"; try c.mainContext.save()
+        let accountID = try #require(list.account?.id)
+        let request = try #require(try TaskPhotoLegacyCatchUp.requestInfo(taskID: task.id,
+            listID: list.id, accountID: accountID, container: c))
+        let scope = try #require(request.photoScope)
+        let raw = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:opaque\nSUMMARY;LANGUAGE=fr:Remote\nDUE:20301030T140501\nEND:VTODO\nEND:VCALENDAR"
+        let remote = try SyncBodyValidation.parse(.init(href: request.href, etag: exact ? "baseline" : "changed", icsData: raw), using: .init())
+        if exact {
+            _ = try TaskPhotoLegacyCatchUp.accept(remote, taskID: task.id, listID: list.id,
+                accountID: accountID, expectedRequest: request, responseScope: scope, container: c)
+            let fresh = ModelContext(c)
+            let stored = try #require(try fresh.fetch(FetchDescriptor<TaskItem>()).first)
+            #expect(stored.title == "Local edit")
+            #expect(try SyncPushSnapshot.serialize(stored, stamp: Date()).contains("SUMMARY;LANGUAGE=fr:Local edit"))
+            #expect(try VTODOOpaqueState.load(taskID: task.id, in: fresh)?.dateBaseline?.dueLine == "DUE:20301030T140501")
+        } else {
+            #expect(throws: SyncResourceState.Hold.self) {
+                try TaskPhotoLegacyCatchUp.accept(remote, taskID: task.id, listID: list.id,
+                    accountID: accountID, expectedRequest: request, responseScope: scope, container: c)
+            }
+            let fresh = ModelContext(c)
+            #expect(try VTODOOpaqueState.load(taskID: task.id, in: fresh)?.dateBaseline == nil)
+            #expect(try fresh.fetch(FetchDescriptor<TaskItem>()).first?.title == "Local edit")
+        }
+    }
+
     @Test func missingKnownEmptyCorruptAndUnsupportedVersionsAreDistinct() throws {
         let c = try container(); let context = c.mainContext
         #expect(try VTODOOpaqueState.load(taskID: "t", in: context) == nil)

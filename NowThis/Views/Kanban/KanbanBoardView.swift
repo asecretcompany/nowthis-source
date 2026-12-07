@@ -42,6 +42,8 @@ struct KanbanBoardView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.saveErrorState) private var errorState
     @Environment(\.syncCommands) private var syncCommands
+    @Environment(\.taskBatchReceipt) private var sessionReceipt
+    @State private var showingQuickActions = false
 
     /// The way out when this screen is the hidden-destination sheet rather than a tab.
     ///
@@ -116,19 +118,25 @@ struct KanbanBoardView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if liveLists.isEmpty {
-                    emptyState
-                } else if boardMode == .listSwipe {
-                    KanbanListSwipeView(
-                        taskLists: liveLists,
-                        allTasks: liveRoots,
-                        selectedListID: $selectedListID
-                    )
-                    .refreshable { await refresh() }
-                } else {
-                    boardContent
+            VStack(spacing: 0) {
+                TaskBatchUndoBar()
+
+                Group {
+                    if liveLists.isEmpty {
+                        emptyState
+                    } else if boardMode == .listSwipe {
+                        KanbanListSwipeView(
+                            taskLists: liveLists,
+                            allTasks: liveRoots,
+                            selectedListID: $selectedListID
+                        )
+                        .refreshable { await refresh() }
+                    } else {
+                        boardContent
+                    }
                 }
+                .environment(\.batchRowActions, BatchRowActions(selected: nil, toggle: { _ in },
+                    run: runQuickAction, manage: { showingQuickActions = true }))
             }
             .background(InboundQueryReader(descriptor: FetchDescriptor<TaskList>(sortBy: [SortDescriptor(\TaskList.name)])) { taskLists = $0 })
             .background(InboundQueryReader(descriptor: Self.taskDescriptor(mode: boardMode,
@@ -142,12 +150,34 @@ struct KanbanBoardView: View {
                 TaskDetailView(task: task)
             }
         }
+        .sheet(isPresented: $showingQuickActions) {
+            NavigationStack {
+                PersonalQuickActionsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingQuickActions = false }
+                        }
+                    }
+            }
+            .blocksTaskLinks()
+        }
         .alert("Repeat", isPresented: Binding(
             get: { completionError != nil }, set: { if !$0 { completionError = nil } }
         )) {
             Button("OK", role: .cancel) { completionError = nil }
         } message: {
             if let completionError { Text(completionError.localizedStringResource) }
+        }
+    }
+
+    private func runQuickAction(_ id: String, _ edit: TaskBatchEdit) {
+        let editor = TaskBatchEditor(context: modelContext, commands: syncCommands, errorState: errorState)
+        do {
+            if let receipt = try editor.apply(taskIDs: [id], edit: edit) {
+                sessionReceipt.wrappedValue = receipt
+            }
+        } catch {
+            TaskBatchEditor.report(error, to: errorState)
         }
     }
 

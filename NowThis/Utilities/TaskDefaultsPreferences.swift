@@ -8,9 +8,15 @@ import Foundation
 /// Per-list overrides live on `TaskList`; these are the global fallbacks.
 struct TaskDefaultsPreferences {
 
+    enum DueDateType: String {
+        case timed
+        case allDay
+    }
+
     // MARK: - Keys
 
     static let dueDateRuleKey = "defaultDueDateRule"
+    static let dueDateTypeKey = "defaultDueDateType"
     static let reminderEnabledKey = "defaultReminderEnabled"
     static let allDayReminderMinutesKey = "allDayReminderMinutes"
     static let dueTimeMinutesKey = "defaultDueTimeMinutes"
@@ -39,6 +45,10 @@ struct TaskDefaultsPreferences {
     static var globalDueDateRule: DefaultDueDateRule {
         let raw = UserDefaults.standard.string(forKey: dueDateRuleKey)
         return raw.flatMap(DefaultDueDateRule.init(rawValue:)) ?? .none
+    }
+
+    static var dueDateType: DueDateType {
+        UserDefaults.standard.string(forKey: dueDateTypeKey).flatMap(DueDateType.init(rawValue:)) ?? .timed
     }
 
     /// Whether new tasks that get a due date also get a default reminder.

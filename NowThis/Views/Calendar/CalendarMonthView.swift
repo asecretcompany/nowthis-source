@@ -17,7 +17,6 @@ struct CalendarMonthView: View {
 
     let tasks: [TaskItem]
     @Binding var selectedDate: Date
-    @Binding var displayedMonth: Date
     let projection: CalendarTaskProjection
     @Environment(\.modelContext) private var modelContext
     @Environment(\.saveErrorState) private var errorState
@@ -62,7 +61,7 @@ struct CalendarMonthView: View {
 
             // Day grid
             LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Self.monthSlots(for: displayedMonth, calendar: .current)) { slot in
+                ForEach(Self.monthSlots(for: selectedDate, calendar: .current)) { slot in
                     if let day = slot.value {
                         let bucket = projection.bucket(on: day)
                         DayCell(
@@ -105,7 +104,7 @@ struct CalendarMonthView: View {
 
             Spacer()
 
-            Text(displayedMonth, format: .dateTime.month(.wide).year())
+            Text(selectedDate, format: .dateTime.month(.wide).year())
                 .font(.headline)
 
             Spacer()
@@ -152,10 +151,14 @@ struct CalendarMonthView: View {
         return days.enumerated().map { Slot(id: $0.offset, value: $0.element) }
     }
 
+    static func dateAfterNavigating(from date: Date, by months: Int, calendar: Calendar) -> Date? {
+        calendar.date(byAdding: .month, value: months, to: date)
+    }
+
     private func advanceMonth(by value: Int) {
-        if let newMonth = Calendar.current.date(byAdding: .month, value: value, to: displayedMonth) {
+        if let newDate = Self.dateAfterNavigating(from: selectedDate, by: value, calendar: .current) {
             MotionManager.withAccessibleAnimation(.easeInOut(duration: 0.2)) {
-                displayedMonth = newMonth
+                selectedDate = newDate
             }
         }
     }

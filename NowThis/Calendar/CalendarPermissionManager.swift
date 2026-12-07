@@ -13,7 +13,7 @@ final class CalendarPermissionManager: ObservableObject {
     @Published var authorizationStatus: EKAuthorizationStatus
 
     /// The shared event store used for all EventKit operations.
-    let eventStore: EKEventStore
+    private(set) var eventStore: EKEventStore
 
     init() {
         self.eventStore = EKEventStore()
@@ -35,6 +35,12 @@ final class CalendarPermissionManager: ObservableObject {
     func requestAccess() async -> Bool {
         do {
             let granted = try await eventStore.requestFullAccessToEvents()
+            // A store opened before the consent dialog can retain its undetermined snapshot.
+            // A successful full-access callback authorizes opening a fresh store and reading its calendars.
+            if granted {
+                eventStore = EKEventStore()
+                _ = eventStore.calendars(for: .event)
+            }
             authorizationStatus = EKEventStore.authorizationStatus(for: .event)
             return granted
         } catch {

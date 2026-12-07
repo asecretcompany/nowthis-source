@@ -196,6 +196,50 @@ struct TaskDeepLinkTests {
         #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).map(\.title) == ["Already committed"])
     }
 
+    @Test("Capture waits for onboarding and initial scene setup")
+    func captureWaitsForReadiness() {
+        #expect(TaskCaptureDisposition.resolve(isReady: false, hasComposer: false, isBlocked: false) == .wait)
+    }
+
+    @Test("Capture opens the composer when its presentation surface is ready")
+    func captureOpensWhenReady() {
+        #expect(TaskCaptureDisposition.resolve(isReady: true, hasComposer: false, isBlocked: false) == .openComposer)
+    }
+
+    @Test("An existing Quick Add draft satisfies capture even when another presentation is nested")
+    func captureReusesDraft() {
+        #expect(TaskCaptureDisposition.resolve(isReady: true, hasComposer: true, isBlocked: true) == .reuseComposer)
+    }
+
+    @Test("Capture waits behind an unrelated editor")
+    func captureWaitsBehindEditor() {
+        #expect(TaskCaptureDisposition.resolve(isReady: true, hasComposer: false, isBlocked: true) == .wait)
+    }
+
+    @Test("Foreground requests coalesce until one window claims them")
+    func oneWindowClaimsCapture() {
+        let inbox = TaskCaptureInbox()
+        #expect(!inbox.claim())
+        inbox.request()
+        inbox.request()
+        #expect(inbox.claim())
+        #expect(!inbox.claim())
+        inbox.request()
+        #expect(inbox.claim())
+    }
+
+    @Test("The foreground intent hands one capture request to the host")
+    func foregroundIntentQueuesCapture() async throws {
+        let inbox = TaskCaptureInbox.shared
+        _ = inbox.claim()
+        defer { _ = inbox.claim() }
+
+        _ = try await OpenNewTaskIntent().perform()
+
+        #expect(inbox.claim())
+        #expect(!inbox.claim())
+    }
+
     private struct CancellationFailure: Error {}
 
     @MainActor

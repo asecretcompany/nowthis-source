@@ -54,16 +54,29 @@ struct MainShellView: View {
     @SceneStorage("sidebarSelection") private var selectionKey = "smart:Today"
     @AppStorage("startupScreen") private var startupScreen = "last"
     @State private var selection: SidebarSelection? = .smart(.today)
+    @State private var preferredCompactColumn: NavigationSplitViewColumn = .sidebar
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @State private var hasAppliedStartup = false
     @State private var startedInRegularSizeClasses = false
     @State private var savedFilters = SavedFilterLoadState()
     @Binding private var deepLinkTaskID: String?
+    @Binding private var capture: Bool
+    let allowsCapturePresentation: Bool
     let allowsDeepLinkPresentation: Bool
 
-    init(deepLinkTaskID: Binding<String?> = .constant(nil), allowsDeepLinkPresentation: Bool = true) {
+    init(deepLinkTaskID: Binding<String?> = .constant(nil), capture: Binding<Bool> = .constant(false),
+         allowsCapturePresentation: Bool = false, allowsDeepLinkPresentation: Bool = true) {
         self._deepLinkTaskID = deepLinkTaskID
+        self._capture = capture
+        self.allowsCapturePresentation = allowsCapturePresentation
         self.allowsDeepLinkPresentation = allowsDeepLinkPresentation
+    }
+
+    private func prepareCaptureHost() {
+        guard capture, allowsCapturePresentation, hasAppliedStartup else { return }
+        let next = Self.selectionForDeepLink(current: selection)
+        if next != selection { selection = next }
+        preferredCompactColumn = .detail
     }
 
     private func preparePendingTaskLink() {
@@ -126,11 +139,14 @@ struct MainShellView: View {
 
     var body: some View {
         let retry: (() -> Void)? = savedFilters.loadFailed ? { refreshSavedFilters() } : nil
-        return NavigationSplitView(columnVisibility: $columnVisibility) {
+        return NavigationSplitView(columnVisibility: $columnVisibility,
+            preferredCompactColumn: $preferredCompactColumn) {
             SidebarView(savedFilters: savedFilters.verifiedFilters, retrySavedFilters: retry, selection: $selection)
         } detail: {
             DetailColumn(selection: selection, savedFilter: selectedFilter, lastKnownFilterName: selectedFilterName,
                 retrySavedFilters: retry, deepLinkTaskID: $deepLinkTaskID,
+                capture: $capture, allowsCapturePresentation: allowsCapturePresentation && hasAppliedStartup
+                    && (horizontalSizeClass != .compact || preferredCompactColumn == .detail),
                 allowsDeepLinkPresentation: allowsDeepLinkPresentation && hasAppliedStartup,
                 showsSidebarButton: needsCompactSidebarButton)
         }
@@ -151,6 +167,9 @@ struct MainShellView: View {
         .onReceive(NotificationCenter.default.publisher(for: SavedFilterStore.didCommit)) { notification in
             guard notification.object as? String == CalendarMirrorState.storeKey(modelContext.container) else { return }
             refreshSavedFilters()
+        }
+        .onChange(of: capture && allowsCapturePresentation && hasAppliedStartup, initial: true) { _, ready in
+            if ready { prepareCaptureHost() }
         }
         .onChange(of: deepLinkTaskID, initial: true) { _, _ in preparePendingTaskLink() }
         .onChange(of: allowsDeepLinkPresentation) { _, allowed in
@@ -204,6 +223,8 @@ private struct DetailColumn: View {
     let lastKnownFilterName: String?
     let retrySavedFilters: (() -> Void)?
     @Binding var deepLinkTaskID: String?
+    @Binding var capture: Bool
+    let allowsCapturePresentation: Bool
     let allowsDeepLinkPresentation: Bool
     let showsSidebarButton: Bool
 
@@ -215,6 +236,7 @@ private struct DetailColumn: View {
             case .tag, .smart, .taskList, .savedFilter:
                 TaskListView(selection: selection, savedFilter: savedFilter, lastKnownFilterName: lastKnownFilterName,
                     retrySavedFilters: retrySavedFilters, deepLinkTaskID: $deepLinkTaskID,
+                    capture: $capture, allowsCapturePresentation: allowsCapturePresentation,
                     allowsDeepLinkPresentation: allowsDeepLinkPresentation, showsSidebarButton: showsSidebarButton)
             }
         } else {

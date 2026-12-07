@@ -153,6 +153,12 @@ struct NonViewStringProducerGuardTests {
     }
 
     static let exemptions: [Exemption] = [
+        Exemption(file: "NowThis/Services/PersonalQuickActionStore.swift", text: "personalQuickActions.v1",
+                  reason: "Versioned UserDefaults key for the on-device action library."),
+        Exemption(file: "NowThis/Services/CompactTaskRows.swift", text: "compactTaskRowsEnabled",
+                  reason: "UserDefaults key for the on-device task row density preference."),
+        Exemption(file: "NowThis/Services/CompactTaskRows.swift", text: "compactTaskRowsSettings",
+                  reason: "UserDefaults key for the on-device task row layout settings."),
         Exemption(file: "NowThis/Services/ReminderReconciliationCoordinator.swift", text: "hourly",
                   reason: "Internal trigger tag hashed into the scheduling fingerprint; never displayed."),
         Exemption(file: "NowThis/Services/ReminderReconciliationCoordinator.swift", text: "nil",
@@ -244,6 +250,9 @@ struct NonViewStringProducerGuardTests {
          "nowthis-\\(…)@nowthis.app", "\\(…).ics"].map {
         Exemption(file: "NowThis/Calendar/NextcloudCalendarReceipts.swift", text: $0,
                   reason: "Wire identity for a DAV calendar or event, or a reserved collection path used to hold legacy claims.")
+    } + ["nowthis-", "@nowthis.app", "@nowthis.app.ics", ".ics"].map {
+        Exemption(file: "NowThis/Calendar/CalendarAgendaReader.swift", text: $0,
+                  reason: "VEVENT UID and resource-name fragments used to check device provider identifiers against DAV receipts.")
     } + ["calendar-nextcloud-v1:", "destination:", "event:", "claim:"].map {
         Exemption(file: "NowThis/Calendar/NextcloudCalendarReceipts.swift", text: $0,
                   reason: "Private SyncMetadata receipt namespace or row-key segment.")

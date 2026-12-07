@@ -90,12 +90,18 @@ struct ICalendarParser {
         var photos: [TaskPhotoAttachment] = []
         var opaqueAttachments: [String] = []
         var opaqueProperties: [String] = []
+        var parameterizedTextLines: [String: [String]] = [:]
+        var hasUnsupportedTextParameters = false
         var alarmBlocks: [[String]] = []
         var status: String?
         var priority: Int = 0
         var percentComplete: Int = 0
         var dueDate: Date?
         var startDate: Date?
+        var dueLine: String?
+        var startLine: String?
+        var timeZoneBlocks: [[String]] = []
+        var calendarProperties: [String] = []
         var completedDate: Date?
         var createdDate: Date?
         var lastModifiedDate: Date?
@@ -131,7 +137,8 @@ struct ICalendarParser {
 
     /// Parses VTODOs using a cache owned by the calling parser worker.
     /// Reuse `formatterCache` across resources handled by that worker.
-    static func parseVTODOs(from icsString: String, using formatterCache: FormatterCache, limits: WorkLimits = .default) throws -> [VTODOData] {
+    static func parseVTODOs(from icsString: String, using formatterCache: FormatterCache, limits: WorkLimits = .default,
+                            preservesNextcloudOriginalsAsOpaque: Bool = false) throws -> [VTODOData] {
         var todos: [VTODOData] = []
         var currentTodo = VTODOData()
         var inVTODO = false
@@ -143,6 +150,8 @@ struct ICalendarParser {
         var contentLines = 0
         var opaqueBytes = 0
         var categoryBytes = 0
+        var seenSingletonText = Set<String>()
+        var seenPhotoIDs = Set<String>()
         func chargeOpaque(_ count: Int) throws {
             guard count <= limits.maxOpaqueBytes - opaqueBytes else {
                 throw WorkLimitExceeded(kind: .opaqueBytes)
@@ -152,12 +161,13 @@ struct ICalendarParser {
         try forEachUnfoldedLine(icsString, limits: limits, opaqueBytes: { opaqueBytes }, inAlarm: { inVALARM }, inTodo: { inVTODO }) { line in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return }
-            if inVTODO, trimmed != "END:VTODO" {
+            let marker = trimmed.uppercased()
+            if inVTODO, marker != "END:VTODO" {
                 guard contentLines < limits.maxContentLines else { throw WorkLimitExceeded(kind: .contentLines) }
                 contentLines += 1
             }
 
-            if trimmed == "BEGIN:VTODO" {
+            if marker == "BEGIN:VTODO" {
                 guard !inVTODO else { throw VTODOOpaqueState.StateError.malformed }
                 inVTODO = true
                 inVALARM = false
@@ -167,10 +177,12 @@ struct ICalendarParser {
                 contentLines = 0
                 opaqueBytes = 0
                 categoryBytes = 0
+                seenSingletonText.removeAll(keepingCapacity: true)
+                seenPhotoIDs.removeAll(keepingCapacity: true)
                 return
             }
 
-            if trimmed == "END:VTODO" {
+            if marker == "END:VTODO" {
                 guard !inVALARM else { throw VTODOOpaqueState.StateError.malformed }
                 if !currentTodo.uid.isEmpty {
                     todos.append(currentTodo)
@@ -182,7 +194,7 @@ struct ICalendarParser {
             }
 
             // Handle nested VALARM component
-            if inVTODO && trimmed == "BEGIN:VALARM" {
+            if inVTODO && marker == "BEGIN:VALARM" {
                 guard !inVALARM else { throw VTODOOpaqueState.StateError.malformed }
                 try chargeOpaque("BEGIN:VALARM".utf8.count)
                 alarmBlock = ["BEGIN:VALARM"]
@@ -191,7 +203,7 @@ struct ICalendarParser {
                 return
             }
 
-            if inVALARM && trimmed == "END:VALARM" {
+            if inVALARM && marker == "END:VALARM" {
                 try chargeOpaque("END:VALARM".utf8.count)
                 alarmBlock.append("END:VALARM")
                 guard VTODOOpaqueState.safeAlarm(alarmBlock) else { throw VTODOOpaqueState.StateError.malformed }
@@ -221,29 +233,67 @@ struct ICalendarParser {
             if inVTODO {
                 if splitProperty(trimmed).name == "ATTACH" {
                     if let photo = try TaskPhotoAttachment.decode(trimmed) {
-                        guard !currentTodo.photos.contains(where: { $0.id == photo.id }) else {
+                        guard seenPhotoIDs.insert(photo.id).inserted else {
                             throw TaskPhotoAttachmentError.duplicateIdentity
                         }
-                        guard currentTodo.photos.count < 5 else { throw TaskPhotoAttachmentError.invalid }
-                        currentTodo.photos.append(photo)
+                        guard seenPhotoIDs.count <= 5 else { throw TaskPhotoAttachmentError.invalid }
+                        if preservesNextcloudOriginalsAsOpaque && photo.referencesNextcloudOriginal {
+                            // Keep the bounded wire attachment without creating a local Nextcloud file binding.
+                            currentTodo.opaqueAttachments.append(trimmed)
+                        } else {
+                            currentTodo.photos.append(photo)
+                        }
                     } else {
                         try chargeOpaque(trimmed.utf8.count)
                         currentTodo.opaqueAttachments.append(trimmed)
                     }
                 }
                 let name = splitProperty(line).name
-                guard name != "BEGIN", name != "END" else { throw VTODOOpaqueState.StateError.malformed }
+                guard name != "BEGIN", name != "END",
+                      !(name == "DUE" && currentTodo.dueLine != nil),
+                      !(name == "DTSTART" && currentTodo.startLine != nil) else { throw VTODOOpaqueState.StateError.malformed }
+                if modeledTextNames.contains(name) {
+                    let duplicate = name != "CATEGORIES" && !seenSingletonText.insert(name).inserted
+                    if let separator = line.firstIndex(where: { $0 == ";" || $0 == ":" }), line[separator] == ";" {
+                        if !duplicate, textParameters(in: line, name: name) != nil {
+                            try chargeOpaque(line.utf8.count)
+                            currentTodo.parameterizedTextLines[name, default: []].append(line)
+                        } else {
+                            currentTodo.hasUnsupportedTextParameters = true
+                        }
+                    } else if duplicate, currentTodo.parameterizedTextLines[name] != nil {
+                        currentTodo.hasUnsupportedTextParameters = true
+                    }
+                }
                 if name == "CATEGORIES" {
                     if currentTodo.categories == nil { currentTodo.categories = [] }
                     try appendCategories(splitProperty(line).value, to: &currentTodo.categories!, limits: limits, totalBytes: &categoryBytes)
                 } else {
                     if isOpaqueProperty(line) { try chargeOpaque(line.utf8.count) }
-                    parseTodoProperty(line: line, into: &currentTodo, formatterCache: formatterCache)
+                    try parseTodoProperty(line: line, into: &currentTodo, formatterCache: formatterCache)
                 }
             }
         }
 
         guard !inVTODO && !inVALARM else { throw VTODOOpaqueState.StateError.malformed }
+        let blocks = try timeZoneComponents(from: icsString, limits: limits)
+        for index in todos.indices {
+            todos[index].timeZoneBlocks = blocks
+            for (line, isDue) in [(todos[index].dueLine, true), (todos[index].startLine, false)] {
+                guard let line, let tzid = parseTZID(from: line), TimeZone(identifier: tzid) == nil else { continue }
+                guard let zone = fixedTimeZone(tzid: tzid, blocks: blocks) else {
+                    throw VTODOOpaqueState.StateError.unsupportedTimeZone
+                }
+                guard let date = formatterCache.date(from: splitProperty(line).value, in: zone) else {
+                    throw VTODOOpaqueState.StateError.malformed
+                }
+                if isDue { todos[index].dueDate = date } else { todos[index].startDate = date }
+            }
+            guard (todos[index].dueLine == nil || todos[index].dueDate != nil),
+                  (todos[index].startLine == nil || todos[index].startDate != nil) else {
+                throw VTODOOpaqueState.StateError.malformed
+            }
+        }
         return todos
     }
 
@@ -256,8 +306,10 @@ struct ICalendarParser {
     }
 
     /// Parses one VTODO using a cache owned by the calling parser worker.
-    static func parseSingleVTODO(from icsString: String, using formatterCache: FormatterCache, limits: WorkLimits = .default) throws -> VTODOData? {
-        let todos = try parseVTODOs(from: icsString, using: formatterCache, limits: limits)
+    static func parseSingleVTODO(from icsString: String, using formatterCache: FormatterCache, limits: WorkLimits = .default,
+                                 preservesNextcloudOriginalsAsOpaque: Bool = false) throws -> VTODOData? {
+        let todos = try parseVTODOs(from: icsString, using: formatterCache, limits: limits,
+            preservesNextcloudOriginalsAsOpaque: preservesNextcloudOriginalsAsOpaque)
         return todos.first
     }
 
@@ -329,7 +381,7 @@ struct ICalendarParser {
     /// is internal, allowing arbitrarily padded empty values without retaining it.
     private static func appendCategories(
         _ value: String, to categories: inout [String], limits: WorkLimits,
-        totalBytes: inout Int
+        totalBytes: inout Int, checkCancellation: Bool = true
     ) throws {
         var decoded = ""
         var decodedBytes = 0
@@ -369,7 +421,7 @@ struct ICalendarParser {
             whitespaceBytes = 0
         }
         for scalar in value.unicodeScalars {
-            if visited % 256 == 0 { try Task.checkCancellation() }
+            if checkCancellation, visited % 256 == 0 { try Task.checkCancellation() }
             visited += 1
             if escaping {
                 switch scalar {
@@ -478,7 +530,7 @@ struct ICalendarParser {
         line: String,
         into todo: inout VTODOData,
         formatterCache: FormatterCache
-    ) {
+    ) throws {
         let (name, value) = splitProperty(line)
 
         switch name {
@@ -495,9 +547,11 @@ struct ICalendarParser {
         case "PERCENT-COMPLETE":
             todo.percentComplete = min(100, max(0, Int(value) ?? 0))
         case "DUE":
+            todo.dueLine = line
             todo.dueDate = parseDate(value, tzid: parseTZID(from: line), formatterCache: formatterCache)
             todo.isDueDateOnly = !value.contains("T")
         case "DTSTART":
+            todo.startLine = line
             todo.startDate = parseDate(value, tzid: parseTZID(from: line), formatterCache: formatterCache)
             todo.isStartDateOnly = !value.contains("T")
         case "COMPLETED":
@@ -522,6 +576,7 @@ struct ICalendarParser {
                 todo.parentUID = value
             } else { todo.opaqueProperties.append(line) }
         case "RRULE":
+            try validateRecurrenceMonthDays(value)
             todo.recurrenceRule = value
         case "X-APPLE-SORT-ORDER":
             todo.manualSortOrder = Int(value.trimmingCharacters(in: .whitespaces))
@@ -529,6 +584,23 @@ struct ICalendarParser {
             break
         default:
             todo.opaqueProperties.append(line)
+        }
+    }
+
+    /// Check the list syntax defined by RFC 5545 §3.3.10 and preserve the whole rule verbatim.
+    private static func validateRecurrenceMonthDays(_ rule: String) throws {
+        for part in rule.split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.first?.uppercased() == "BYMONTHDAY" else { continue }
+            guard pair.count == 2, !pair[1].isEmpty else { throw VTODOOpaqueState.StateError.malformed }
+            let days = pair[1].split(separator: ",", omittingEmptySubsequences: false)
+            for day in days {
+                let digits = day.first == "+" || day.first == "-" ? day.utf8.dropFirst() : day.utf8[...]
+                guard (1...2).contains(digits.count), digits.allSatisfy({ (48...57).contains($0) }),
+                      let value = Int(day), (1...31).contains(abs(value)) else {
+                    throw VTODOOpaqueState.StateError.malformed
+                }
+            }
         }
     }
 
@@ -568,6 +640,59 @@ struct ICalendarParser {
             }
         }
         return nil
+    }
+
+    static let modeledTextNames: Set<String> = ["SUMMARY", "DESCRIPTION", "LOCATION", "CATEGORIES"]
+
+    /// Returns only the parameter combinations this client can write back safely.
+    static func textParameters(in line: String, name: String) -> (language: Substring?, value: Substring)? {
+        guard modeledTextNames.contains(name), let colon = findPropertyColon(in: line),
+              let separator = line[..<colon].firstIndex(of: ";") else { return nil }
+        let header = line[line.index(after: separator)..<colon]
+        var language: Substring?
+        var hasAlternate = false
+        var quoted = false
+        var start = header.startIndex
+        func admit(_ parameter: Substring) -> Bool {
+            let pair = parameter.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { return false }
+            let value = pair[1]
+            switch pair[0].uppercased() {
+            case "LANGUAGE":
+                let subtags = value.split(separator: "-", omittingEmptySubsequences: false)
+                guard language == nil, !subtags.isEmpty, subtags.allSatisfy({ subtag in
+                    !subtag.isEmpty && subtag.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) }
+                }) else { return false }
+                language = parameter
+                return true
+            case "ALTREP":
+                guard name != "CATEGORIES", !hasAlternate, value.count > 2,
+                      value.first == "\"", value.last == "\"" else { return false }
+                let uri = value.dropFirst().dropLast()
+                guard !uri.contains(where: { $0.isWhitespace || $0 == "\"" }),
+                      URLComponents(string: String(uri))?.scheme != nil else { return false }
+                hasAlternate = true
+                return true
+            default:
+                return false
+            }
+        }
+        for index in header.indices {
+            if header[index] == "\"" { quoted.toggle() }
+            if header[index] == ";", !quoted {
+                guard admit(header[start..<index]) else { return nil }
+                start = header.index(after: index)
+            }
+        }
+        guard !quoted, admit(header[start...]) else { return nil }
+        return (language, line[line.index(after: colon)...])
+    }
+
+    static func categoryValues(_ value: Substring) throws -> [String] {
+        var names: [String] = []
+        var totalBytes = 0
+        try appendCategories(String(value), to: &names, limits: .default, totalBytes: &totalBytes, checkCancellation: false)
+        return names
     }
 
     // MARK: - Date Parsing
@@ -618,6 +743,50 @@ struct ICalendarParser {
         // Date-only: 20240115 — stored as midnight UTC representing a whole
         // calendar day (interpreted to the local day via DueDateHelper).
         return dateFormatter.date(from: cleanValue)
+    }
+
+    /// Retain timezone components needed by unchanged external date properties.
+    private static func timeZoneComponents(from text: String, limits: WorkLimits) throws -> [[String]] {
+        var blocks: [[String]] = []
+        var current: [String] = []
+        var depth = 0
+        var bytes = 0
+        for line in unfoldLines(text).components(separatedBy: .newlines) where !line.isEmpty {
+            if depth == 0 {
+                if line.uppercased() == "BEGIN:VTIMEZONE" { current = [line]; depth = 1 }
+                continue
+            }
+            bytes += line.utf8.count
+            guard bytes <= limits.maxOpaqueBytes else { throw WorkLimitExceeded(kind: .opaqueBytes) }
+            current.append(line)
+            if line.uppercased().hasPrefix("BEGIN:") { depth += 1 }
+            if line.uppercased().hasPrefix("END:") { depth -= 1 }
+            if depth == 0 {
+                guard VTODOOpaqueState.safeTimeZone(current) else { throw VTODOOpaqueState.StateError.malformed }
+                blocks.append(current); current = []
+            }
+        }
+        guard depth == 0 else { throw VTODOOpaqueState.StateError.malformed }
+        return blocks
+    }
+
+    /// Custom zones with one constant offset can be interpreted without assuming
+    /// the device timezone. Other custom definitions require a full timezone engine.
+    private static func fixedTimeZone(tzid: String, blocks: [[String]]) -> TimeZone? {
+        guard let block = blocks.first(where: { $0.contains(where: { splitProperty($0).name == "TZID" && splitProperty($0).value == tzid }) }) else { return nil }
+        let offsets = block.compactMap { line -> String? in
+            let (name, value) = splitProperty(line)
+            return name == "TZOFFSETTO" || name == "TZOFFSETFROM" ? value : nil
+        }
+        guard !offsets.isEmpty, Set(offsets).count == 1, let value = offsets.first,
+              value.count == 5 || value.count == 7, let sign = value.first,
+              sign == "+" || sign == "-" else { return nil }
+        let digits = Array(value.dropFirst())
+        guard let hours = Int(String(digits[0...1])), let minutes = Int(String(digits[2...3])),
+              hours <= 23, minutes <= 59 else { return nil }
+        let seconds = digits.count == 6 ? Int(String(digits[4...5])) : 0
+        guard let seconds, seconds <= 59 else { return nil }
+        return TimeZone(secondsFromGMT: (sign == "-" ? -1 : 1) * (hours * 3600 + minutes * 60 + seconds))
     }
 
     /// Extracts the `TZID` parameter from a property line, if present.

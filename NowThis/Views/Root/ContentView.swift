@@ -10,6 +10,7 @@ struct ContentView: View {
 
     @Query private var accounts: [ServerAccount]
     @Binding var deepLinkTaskID: String?
+    var capture: Binding<Bool> = .constant(false)
 
     /// Persisted appearance preference; `.system` follows the device setting.
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
@@ -23,7 +24,7 @@ struct ContentView: View {
             if accounts.isEmpty {
                 WelcomeView()
             } else {
-                MainTabView(deepLinkTaskID: $deepLinkTaskID)
+                MainTabView(deepLinkTaskID: $deepLinkTaskID, capture: capture)
             }
         }
         .animation(.easeInOut(duration: 0.3), value: accounts.isEmpty)
@@ -44,6 +45,7 @@ struct MainTabView: View {
     /// cannot change a key's type in place. Everyone lands on Tasks once after
     /// updating, which is the correct trade — the old value is meaningless.
     @SceneStorage("selectedTabToken") private var selectedTabToken = AppTab.tasks.token
+    @State private var batchReceipt: TaskBatchReceipt?
     @State private var settingsPath: [SettingsView.Destination] = []
 
     /// The user's chosen tabs, in order. Settings is pinned and never stored.
@@ -54,13 +56,15 @@ struct MainTabView: View {
     @State private var hasAppliedStartupTab = false
 
     @Binding var deepLinkTaskID: String?
+    @Binding private var capture: Bool
     @State private var hasReceivedTaskLink = false
     @State private var hasResolvedInitialNotices = false
     @State private var taskLinkPresentations = TaskLinkPresentationState()
     @State private var translationNoticeToken = UUID()
     @State private var trashedNoticeToken = UUID()
 
-    init(deepLinkTaskID: Binding<String?>) {
+    init(deepLinkTaskID: Binding<String?>, capture: Binding<Bool> = .constant(false)) {
+        self._capture = capture
         self._deepLinkTaskID = deepLinkTaskID
         self._hasReceivedTaskLink = State(initialValue: deepLinkTaskID.wrappedValue != nil)
     }
@@ -88,6 +92,24 @@ struct MainTabView: View {
     private var canPresentTaskLink: Bool {
         hasResolvedInitialNotices && !taskLinkPresentations.isBlocked
             && !showingTranslationDisclosure && pendingTrashedLists.isEmpty
+    }
+
+    private var captureDisposition: TaskCaptureDisposition {
+        guard capture else { return .wait }
+        return .resolve(isReady: hasAppliedStartupTab && hasResolvedInitialNotices,
+            hasComposer: taskLinkPresentations.hasQuickAddComposer,
+            isBlocked: !canPresentTaskLink || deepLinkTaskID != nil)
+    }
+
+    private func routeCapture(_ disposition: TaskCaptureDisposition) {
+        switch disposition {
+        case .wait:
+            break
+        case .reuseComposer:
+            capture = false
+        case .openComposer:
+            if selectedTabToken != AppTab.tasks.token { selectedTabToken = AppTab.tasks.token }
+        }
     }
 
     private func activatePendingTaskTab() {
@@ -162,7 +184,11 @@ struct MainTabView: View {
             taskLinkPresentations.setActive(showingTranslationDisclosure, token: translationNoticeToken)
             hasResolvedInitialNotices = true
         }
+        .environment(\.taskBatchReceipt, $batchReceipt)
         .environment(\.taskLinkPresentations, taskLinkPresentations)
+        .onChange(of: captureDisposition, initial: true) { _, disposition in
+            routeCapture(disposition)
+        }
         .onChange(of: canPresentTaskLink) { _, allowed in
             if allowed { activatePendingTaskTab() }
         }
@@ -323,6 +349,9 @@ struct MainTabView: View {
         switch tab {
         case .tasks:
             MainShellView(deepLinkTaskID: $deepLinkTaskID,
+                capture: $capture,
+                allowsCapturePresentation: captureDisposition == .openComposer
+                    && Self.resolveSelection(selectedTabToken, visible: visibleTabs) == .tasks,
                 allowsDeepLinkPresentation: canPresentTaskLink
                     && Self.resolveSelection(selectedTabToken, visible: visibleTabs) == .tasks)
         case .board:

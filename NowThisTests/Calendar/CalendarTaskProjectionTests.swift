@@ -139,6 +139,16 @@ struct CalendarTaskProjectionTests {
         #expect(sundayFirst.map(\.id) == mondayFirst.map(\.id))
     }
 
+    @Test("Month navigation clamps January 31 in common and leap years")
+    func monthNavigationClampsAtFebruaryEnd() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        for (start, expected) in [("2027-01-31T12:00:00Z", "2027-02-28T12:00:00Z"),
+                                  ("2028-01-31T12:00:00Z", "2028-02-29T12:00:00Z")] {
+            #expect(CalendarMonthView.dateAfterNavigating(from: instant(start), by: 1, calendar: calendar) == instant(expected))
+        }
+    }
+
     @Test("Padding and dates retain distinct identities at fixed month grid positions")
     func monthSlotIDs() throws {
         var calendar = losAngeles

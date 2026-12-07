@@ -47,6 +47,47 @@ struct VTODOOpaquePropertyRoundTripTests {
             #expect(ICalendarParser.unfoldLines(output).components(separatedBy: "\n").filter { $0 == line }.count == 1)
         }
     }
+    @Test func textParametersSurviveAnUnrelatedEdit() throws {
+        let container = try ModelContainer(for: Schema(SchemaV2.models), configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let task = TaskItem(uid: "language", title: "")
+        context.insert(task)
+        let text = """
+        BEGIN:VTODO
+        UID:language
+        SUMMARY;LANGUAGE=fr:Réunion
+        DESCRIPTION;LANGUAGE=fr;ALTREP="https://example.com/notes;a,b":Ordre du jour
+        LOCATION;LANGUAGE=fr:Bureau
+        CATEGORIES;LANGUAGE=fr:Famille,Ménage
+        CATEGORIES:Routine
+        END:VTODO
+        """
+        let parsed = try SyncBodyValidation.parse(.init(href: "/tasks/language.ics", etag: "one", icsData: text), using: .init())
+        try SyncImportStore(context: context).applyFields(try #require(parsed.todo), to: task)
+        task.priority = .high
+        try context.save()
+        let expected = text.components(separatedBy: "\n").filter { $0.contains(";LANGUAGE") || $0 == "CATEGORIES:Routine" }
+        let output = ICalendarParser.unfoldLines(try SyncPushSnapshot.serialize(task, stamp: Date()))
+        for line in expected {
+            #expect(output.components(separatedBy: "\n").filter { $0 == line }.count == 1)
+        }
+        #expect(output.contains("PRIORITY:1"))
+        task.notes = "Nouveau"
+        let changed = ICalendarParser.unfoldLines(try SyncPushSnapshot.serialize(task, stamp: Date()))
+        #expect(changed.contains("DESCRIPTION;LANGUAGE=fr:Nouveau"))
+        #expect(!changed.contains("ALTREP"))
+    }
+
+    @Test(arguments: ["DESCRIPTION;X-CUSTOM=foo:Notes", "LOCATION;ALTREP=https:Office",
+                      "SUMMARY;LANGUAGE=fr;LANGUAGE=en:Title", "CATEGORIES;ALTREP=alt:Work"])
+    func unsupportedTextParametersHoldTheResource(line: String) throws {
+        let body = "BEGIN:VTODO\nUID:language\n" + line + "\nEND:VTODO"
+        let resource = CalDAVClient.RemoteTask(href: "/tasks/language.ics", etag: "one", icsData: body)
+        let classified = try SyncBodyValidation.classify(resource, using: .init())
+        #expect(classified.shape == .unsupported)
+        #expect(classified.originalBody == body)
+    }
+
     private func parsed(_ content: String) throws -> ICalendarParser.VTODOData {
         try #require(try ICalendarParser.parseSingleVTODO(from: "BEGIN:VTODO\nUID:opaque\nSUMMARY:Original\n" + content + "\nEND:VTODO"))
     }

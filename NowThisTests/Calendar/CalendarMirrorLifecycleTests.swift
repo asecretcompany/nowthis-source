@@ -1,3 +1,4 @@
+import EventKit
 import Foundation
 import Security
 import SwiftData
@@ -392,6 +393,32 @@ struct CalendarMirrorLifecycleTests {
         await coordinator(remote, container: container).reconcileNow()
         #expect(await remote.writes.isEmpty)
         #expect(await remote.events.isEmpty)
+    }
+
+    @Test func agendaHidesOnlyTheAcknowledgedMirrorOfADisplayedTask() async throws {
+        let (container, destination, task) = try fixture()
+        let remote = MirrorLifecycleTransport()
+        #expect(try await manager(remote).syncSingleTask(taskID: task.id, accountID: destination.id,
+                                                         role: .managedMirror, container: container))
+        let target = try #require(await remote.writes.first?.target)
+        let start = try #require(task.dueDate)
+        let mirror = CalendarAppointment(id: .init(item: "mirror", calendar: "shared", occurrence: start),
+                                         title: task.title, start: start, end: start.addingTimeInterval(60), allDay: false,
+                                         sourceType: EKSourceType.calDAV.rawValue, externalID: target.href)
+        var imported = mirror
+        imported.id.item = "copy"
+        imported.externalID = target.uid
+        var meeting = mirror
+        meeting.id.item = "meeting"
+        meeting.externalID = "other@example.org"
+        func visible(_ tasks: [TaskItem]) -> [String] {
+            CalendarAgendaMirrors.visible([mirror, meeting, imported], storeID: "test", tasks: tasks, context: container.mainContext)
+                .map(\.id.item)
+        }
+        #expect(visible([task]) == ["meeting", "copy"])
+        #expect(visible([]) == ["mirror", "meeting", "copy"])
+        task.title = "New title pending mirror sync"
+        #expect(visible([task]) == ["mirror", "meeting", "copy"])
     }
 
     @Test func sameUIDFromTwoSourceAccountsKeepsIndependentDestinationMirrors() async throws {

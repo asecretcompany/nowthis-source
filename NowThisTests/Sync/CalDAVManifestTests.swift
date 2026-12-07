@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import NowThis
 
@@ -64,6 +65,42 @@ struct CalDAVManifestTests {
         #expect(resource.etag == "good")
         #expect(resource.displayName.isEmpty)
         #expect(resource.statusCode == 200)
+    }
+
+    @Test("Existence verification accepts only a complete response for the requested members",
+          arguments: ["404", "410", "forbidden", "collection", "missing", "duplicate", "partial", "contradictory", "otherTarget"])
+    func confirmAbsentMembers(kind: String) async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let base = "https://" + host
+        let present = response("/tasks/kept.ics")
+        let missing = "<d:response><d:href>/tasks/gone.ics</d:href><d:status>HTTP/1.1 \(kind == "410" ? 410 : 404) Gone</d:status></d:response>"
+        var reply = ScriptedDAVProtocol.Response(body: xml(missing + present))
+        switch kind {
+        case "forbidden": reply.status = 403
+        case "collection": reply.status = 404
+        case "missing": reply.body = xml(missing)
+        case "duplicate": reply.body = xml(missing + present + missing)
+        case "partial": reply.body = xml(missing + response("/tasks/kept.ics", status: 403))
+        case "contradictory": reply.body = xml(present + missing.replacingOccurrences(of: "</d:response>",
+            with: "<d:propstat><d:prop><d:getetag>exists</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"))
+        case "otherTarget": reply.responseURL = URL(string: base + "/other/")
+        default: break
+        }
+        let client = CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: [reply]),
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let hrefs = ["/tasks/kept.ics", "/tasks/gone.ics"]
+        if kind == "404" || kind == "410" {
+            let gone = try await client.confirmedMissingTaskHrefs(baseURL: base, calendarPath: "/tasks/",
+                hrefs: hrefs, credentials: credentials)
+            #expect(gone == ["/tasks/gone.ics"])
+        } else {
+            await #expect(throws: (any Error).self) {
+                try await client.confirmedMissingTaskHrefs(baseURL: base, calendarPath: "/tasks/",
+                    hrefs: hrefs, credentials: credentials)
+            }
+        }
+        let request = try #require(ScriptedDAVProtocol.requests(host: host).first)
+        #expect(!String(decoding: request.body, as: UTF8.self).contains("calendar-data"))
     }
 
     @Test("Batch fetch accounts for every requested href and requests full content")
@@ -173,4 +210,107 @@ struct CalDAVManifestTests {
         #expect(try DAVXMLParser().parse(data: Data(body.utf8)).first?.etag == "quoted")
     }
 
+}
+
+extension CalDAVManifestTests {
+    @Test("An unavailable singleton fallback leaves its sibling eligible to import")
+    func unavailableSingletonFallbackKeepsSibling() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let unavailable = "/tasks/unavailable.ics"
+        let healthy = "/tasks/healthy.ics"
+        let calendarData = "BEGIN:VTODO\nUID:healthy\nEND:VTODO"
+        let responses: [ScriptedDAVProtocol.Response] = [
+            .init(body: xml(response(unavailable, etag: "old") + response(healthy, etag: "current"))),
+            .init(status: 413, body: ""),
+            .init(status: 413, body: ""),
+            .init(status: 403, body: ""),
+            .init(body: xml(response(healthy, etag: "current", content: calendarData)))
+        ]
+        let client = CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: responses),
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let puller = SyncCollectionPuller(client: client)
+        let calendar = CalDAVClient.RemoteCalendar(href: "/tasks/", displayName: "Tasks", ctag: "c1",
+            color: "", syncToken: "", supportsSyncCollection: false, deletedAtRaw: "")
+        let imported = Mutex<[String]>([])
+        let refused = Mutex<[String: Int]>([:])
+        await #expect(throws: SyncCollectionPuller.PullError.unavailableMember(status: 403, reportResponseStatus: nil)) {
+            _ = try await puller.pull(baseURL: "https://" + host, calendar: calendar, credentials: credentials,
+                scope: .init(accountID: "account", listID: "list"), checkpoint: nil,
+                callbacks: .init(
+                    deferMemberRetry: { member, status, reportResponseStatus in
+                        #expect(reportResponseStatus == nil)
+                        refused.withLock { $0[member.href] = status }
+                    },
+                    manifestInventory: { .init(knownETags: [:]) },
+                    deltaInventory: { _ in .init(knownETags: [:]) },
+                    applyBodies: { bodies in imported.withLock { $0.append(contentsOf: bodies.map(\.href)) } },
+                    deleteExplicit: { _ in Issue.record("Incomplete manifest must never delete tasks") },
+                    reconcileCompleteManifest: { _, _ in Issue.record("Incomplete manifest must remain open") },
+                    commitCheckpoint: { _ in Issue.record("Incomplete manifest cannot advance the checkpoint") }
+                ))
+        }
+        #expect(imported.withLock { $0 } == [healthy])
+        #expect(refused.withLock { $0 } == [unavailable: 403])
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == ["REPORT", "REPORT", "REPORT", "GET", "REPORT"])
+    }
+
+    @Test("An unavailable singleton fallback records a member failure", arguments: [403, 404, 410])
+    func unavailableSingletonFallback(status: Int) async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let href = "/work/unavailable.ics"
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 413, body: ""),
+            .init(status: status, body: "")
+        ])
+        let client = CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        do {
+            _ = try await client.fetchTaskBatch(baseURL: "https://" + host, calendarPath: "/work/",
+                hrefs: [href], credentials: .init(username: "fixture", password: "fixture"))
+            Issue.record("Expected a scoped member failure")
+        } catch let failure as DAVPartialTaskBatch {
+            #expect(failure.bodies.isEmpty)
+            #expect(failure.failed == [href: status])
+            #expect(failure.reportResponseStatus == nil)
+        }
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.map(\.method) == ["REPORT", "GET"])
+        #expect(requests.last?.path == href)
+    }
+
+    @Test("Singleton fallback leaves authentication and collection failures intact", arguments: [false, true])
+    func fallbackDoesNotMaskAdmissionFailure(authentication: Bool) async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let responses: [ScriptedDAVProtocol.Response] = authentication
+            ? [.init(status: 413, body: ""), .init(status: 401, body: "")]
+            : [.init(status: 403, body: "")]
+        let client = CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: responses),
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        do {
+            _ = try await client.fetchTaskBatch(baseURL: "https://" + host, calendarPath: "/work/",
+                hrefs: ["/work/unavailable.ics"], credentials: .init(username: "fixture", password: "fixture"))
+            Issue.record("Expected the original HTTP failure")
+        } catch CalDAVError.unauthorized where authentication {
+        } catch CalDAVError.forbidden where !authentication {
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == (authentication ? ["REPORT", "GET"] : ["REPORT"]))
+    }
+
+    @Test("A single 413 on multiget falls back to one scoped GET and retains its revision")
+    func multigetSizeLimitFallback() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let cal = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:sample\r\nEND:VTODO\r\nEND:VCALENDAR"
+        let configuration = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 413, body: ""),
+            .init(status: 200, body: cal, headers: ["ETag": "\"r1\""])
+        ])
+        let client = CalDAVClient(configuration: configuration, retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let items = try await client.fetchTaskBatch(baseURL: "https://" + host, calendarPath: "/work/",
+            hrefs: ["/work/example.ics"], credentials: .init(username: "fixture", password: "fixture"))
+        #expect(items.first?.etag == "r1")
+        #expect(items.first?.icsData == cal)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.map(\.method) == ["REPORT", "GET"])
+        #expect(requests.first?.depth == nil)
+        #expect(requests.last?.path == "/work/example.ics")
+    }
 }

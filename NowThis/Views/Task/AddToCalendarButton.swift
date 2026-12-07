@@ -27,7 +27,7 @@ struct AddToCalendarButton: View {
 
     /// Nextcloud accounts (non-vault) filtered locally.
     private var nextcloudAccounts: [ServerAccount] {
-        allAccounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode != .vault }
+        allAccounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode.supportsNextcloudServices }
     }
 
     var body: some View {

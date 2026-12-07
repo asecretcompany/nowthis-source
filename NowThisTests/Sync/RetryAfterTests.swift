@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import NowThis
 
@@ -77,6 +78,65 @@ struct RetryAfterTests {
         #expect(resources.isEmpty)
         #expect(await recorder.sleeps == [10])
     }
+    @Test("A 413 Retry-After defers REPORT and PUT without fallback requests", arguments: ["singleton", "batch", "put"], ["120", "Wed, 21 Oct 2015 07:28:00 GMT"])
+    func payloadTooLargeWithServerDelay(operation: String, header: String) async throws {
+        let host = "private-413-" + UUID().uuidString.lowercased() + ".invalid"
+        let config = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 413, body: "private malformed response", headers: ["Retry-After": header]),
+            .init(status: 200, body: "unexpected")
+        ])
+        let deferral = Mutex<RetryDeferredError?>(nil)
+        let admission = ServerRetryAdmission(accountID: "fixture", checkDeadline: { _ in
+            if let retained = deferral.withLock({ $0 }), retained.deadline > instant { throw retained }
+        }, recordDeadline: { _, retained in deferral.withLock { $0 = retained } })
+        let log = SyncLog()
+        let client = CalDAVClient(configuration: config, now: { instant })
+        let base = "https://" + host
+        let credentials = CalDAVClient.Credentials(username: "private-user", password: "private-password")
+        await SyncLog.$current.withValue(log) {
+            await ServerRetryAdmission.$current.withValue(admission) {
+                do {
+                    if operation == "put" {
+                        _ = try await client.putTask(baseURL: base, taskPath: "/tasks/private.ics", icsData: "private task", etag: nil, credentials: credentials)
+                    } else {
+                        let hrefs = operation == "singleton" ? ["/tasks/private.ics"] : ["/tasks/private.ics", "/tasks/other.ics"]
+                        _ = try await client.fetchTaskBatch(baseURL: base, calendarPath: "/tasks/", hrefs: hrefs, credentials: credentials)
+                    }
+                    Issue.record("Expected a server deferral")
+                } catch let error as RetryDeferredError {
+                    #expect(error.deadline == instant.addingTimeInterval(header == "120" ? 120 : 10))
+                    #expect(error.httpStatusCode == 413)
+                } catch { Issue.record("Expected a server deferral, got \(type(of: error))") }
+                await #expect(throws: RetryDeferredError.self) {
+                    _ = try await client.fetchTask(baseURL: base, taskPath: "/tasks/private.ics", credentials: credentials)
+                }
+                await #expect(throws: RetryDeferredError.self) {
+                    _ = try await client.putTask(baseURL: base, taskPath: "/tasks/private.ics", icsData: "private task", etag: nil, credentials: credentials)
+                }
+            }
+        }
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == [operation == "put" ? "PUT" : "REPORT"])
+        let report = log.report()
+        for secret in [host, "private.ics", "private task", "private-user", "private-password", "private malformed response"] {
+            #expect(!report.contains(secret))
+        }
+    }
+
+    @Test("Expired or invalid 413 Retry-After leaves singleton GET fallback available",
+          arguments: ["0", "invalid", "Wed, 21 Oct 2015 07:27:00 GMT"])
+    func expiredPayloadDelayAllowsFallback(header: String) async throws {
+        let host = "expired-413-" + UUID().uuidString.lowercased() + ".invalid"
+        let config = ScriptedDAVProtocol.install(host: host, responses: [
+            .init(status: 413, body: "", headers: ["Retry-After": header]),
+            .init(status: 200, body: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", headers: ["ETag": "fixture-etag"])
+        ])
+        let client = CalDAVClient(configuration: config, now: { instant })
+        let tasks = try await client.fetchTaskBatch(baseURL: "https://" + host, calendarPath: "/tasks/",
+            hrefs: ["/tasks/one.ics"], credentials: .init(username: "fixture", password: "fixture"))
+        #expect(tasks.count == 1)
+        #expect(ScriptedDAVProtocol.requests(host: host).map(\.method) == ["REPORT", "GET"])
+    }
+
     @Test("All write operations respect service unavailable Retry After", arguments: ["put", "delete", "patch", "create"])
     func writeRetryAfter(operation: String) async throws {
         let host = UUID().uuidString.lowercased() + ".invalid"

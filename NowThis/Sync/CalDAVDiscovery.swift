@@ -10,6 +10,8 @@ struct CalDAVDiscoveryResult: Sendable {
     let calendarHomeURL: URL
     let calendars: CalDAVClient.DiscoveredCalendars
     let collectionAddresses: [DAVDiscoveryAddress]
+    var isDirectCollection = false
+    var identityURL: URL { principalURL ?? calendarHomeURL }
 }
 
 struct CalDAVDiscovery {
@@ -17,9 +19,131 @@ struct CalDAVDiscovery {
     var validateAccount: @Sendable () async throws -> Void = {}
     var validateRequestAttempts = false
     private let caldav = "urn:ietf:params:xml:ns:caldav"
+    private let principalProperty = "<d:current-user-principal/>"
+    private let homeProperty = "<c:calendar-home-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>"
+    private let collectionProperties = [
+        "<d:displayname/>", "<d:resourcetype/>", "<cs:getctag xmlns:cs=\"http://calendarserver.org/ns/\"/>",
+        "<d:sync-token/>", "<d:supported-report-set/>",
+        "<c:supported-calendar-component-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>",
+        "<x:calendar-color xmlns:x=\"http://apple.com/ns/ical/\"/>", "<d:current-user-privilege-set/>"
+    ]
 
     private var attemptValidation: (@Sendable () async throws -> Void)? {
         validateRequestAttempts ? validateAccount : nil
+    }
+
+    func discover(address: CalDAVServerAddress, credentials: CalDAVClient.Credentials) async throws -> CalDAVDiscoveryResult {
+        let limit = ContinuousClock.now.advanced(by: .seconds(45))
+        let deadline = min(DAVDiscoveryContext.deadline ?? limit, limit)
+        return try await DAVDiscoveryContext.$deadline.withValue(deadline) {
+            try await discoverGeneric(endpoint: address.url, credentials: credentials)
+        }
+    }
+
+    private func discoverGeneric(endpoint: URL, credentials: CalDAVClient.Credentials) async throws -> CalDAVDiscoveryResult {
+        guard let wellKnown = URL(string: "/.well-known/caldav", relativeTo: endpoint)?.absoluteURL else {
+            throw CalDAVError.invalidURL
+        }
+        let candidates = Self.sameResource(endpoint, wellKnown) ? [endpoint] : [endpoint, wellKnown]
+        var lastMissing = DAVDiscoveryFailure(stage: .principal, method: .propfind, httpStatus: nil, reason: .metadataMissing)
+        for candidate in candidates {
+            do {
+                let seed = try await genericProbe(candidate, origin: endpoint, credentials: credentials,
+                    properties: [principalProperty, homeProperty] + collectionProperties, stage: .principal)
+                var principal = try advertisedURL(seed.resource.currentUserPrincipal, responseURL: seed.address.requestURL,
+                    allowedOrigin: endpoint, stage: .principal)
+                var home = try advertisedURL(seed.resource.calendarHomeSet, responseURL: seed.address.requestURL,
+                    allowedOrigin: endpoint, stage: .home)
+                if seed.resource.isCalendar {
+                    guard candidate == endpoint,
+                          Self.sameDiscoveryResource(seed.address.requestURL, endpoint) else {
+                        throw Self.ambiguousCollection
+                    }
+                    return try directCollection(seed.resource, address: seed.address, principalURL: principal)
+                }
+                if home == nil, let principalURL = principal {
+                    let principalProbe = try await genericProbe(principalURL, origin: endpoint, credentials: credentials,
+                        properties: [homeProperty], stage: .home)
+                    guard Self.sameDiscoveryResource(principalURL, principalProbe.address.requestURL) else {
+                        throw DAVDiscoveryFailure(stage: .home, method: .propfind, httpStatus: nil, reason: .ambiguousIdentity)
+                    }
+                    principal = principalProbe.address.requestURL
+                    home = try advertisedURL(principalProbe.resource.calendarHomeSet,
+                        responseURL: principalProbe.address.requestURL, allowedOrigin: endpoint, stage: .home)
+                }
+                guard let home else {
+                    if principal != nil {
+                        lastMissing = DAVDiscoveryFailure(stage: .home, method: .propfind, httpStatus: nil, reason: .metadataMissing)
+                    }
+                    continue
+                }
+                return try await refreshCalendars(homeURL: home, allowedOrigin: endpoint, credentials: credentials,
+                    principalURL: principal, usesNextcloudConventions: false)
+            } catch let failure as DAVDiscoveryFailure
+                where failure.stage != .collections && (failure.reason == .metadataMissing || failure.reason == .methodNotAllowed) {
+                if lastMissing.stage != .home || failure.stage == .home { lastMissing = failure }
+            }
+        }
+        throw lastMissing
+    }
+
+    private func genericProbe(_ target: URL, origin: URL, credentials: CalDAVClient.Credentials, properties: [String],
+                              stage: DAVDiscoveryFailure.Stage) async throws -> (resource: DAVXMLParser.DAVResource, address: DAVDiscoveryAddress) {
+        let response: DAVDiscoveryResponse
+        do {
+            try await validateAccount()
+            response = try await client.discoveryProperties(at: target, properties: properties, depth: "0",
+                allowedOrigin: origin, credentials: credentials, stage: stage, strictPropertyEvidence: true,
+                validateAttempt: attemptValidation)
+        } catch CalDAVError.notFound {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: 404, reason: .metadataMissing)
+        } catch CalDAVError.serverError(statusCode: 405) {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: 405, reason: .methodNotAllowed)
+        }
+        try await validateAccount()
+        guard response.resources.count == 1, let resource = response.resources.first else {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: nil, reason: .unsupportedResponse)
+        }
+        let address = try genericHref(resource.href, responseURL: response.responseURL, allowedOrigin: origin, stage: stage)
+        guard Self.sameDiscoveryResource(address.requestURL, response.responseURL) else {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: nil, reason: .ambiguousIdentity)
+        }
+        if let status = resource.responseStatusCode {
+            switch status {
+            case 404: throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: status, reason: .metadataMissing)
+            case 405: throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: status, reason: .methodNotAllowed)
+            default: try checkStatus(status)
+            }
+        }
+        try checkGenericEvidence(resource, stage: stage)
+        try checkProperty(resource, "current-user-principal", allowMissing: true)
+        try checkProperty(resource, "calendar-home-set", namespace: caldav, allowMissing: true)
+        return (resource, address)
+    }
+
+    private func directCollection(_ resource: DAVXMLParser.DAVResource, address: DAVDiscoveryAddress,
+                                  principalURL: URL?) throws -> CalDAVDiscoveryResult {
+        var resource = resource
+        try checkStatus(resource.statusCode)
+        for status in resource.propertyStatusCodes.values where status != 404 { try checkStatus(status) }
+        try checkProperty(resource, "resourcetype", allowMissing: false)
+        guard resource.isVTODOSupported || resource.usesDefaultCalendarComponents else {
+            throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .metadataMissing)
+        }
+        guard resource.propertyStatus("current-user-privilege-set") == 200,
+              !resource.privileges.isDisjoint(with: ["read", "all"]) else {
+            throw CalDAVError.forbidden
+        }
+        resource.href = address.requestURL.absoluteString
+        let calendars = CalDAVClient.partitionTrashed([resource], usesNextcloudConventions: false)
+        return CalDAVDiscoveryResult(principalURL: principalURL, calendarHomeURL: address.requestURL,
+            calendars: calendars, collectionAddresses: [address], isDirectCollection: true)
+    }
+
+    private func advertisedURL(_ href: String, responseURL: URL, allowedOrigin: URL,
+                               stage: DAVDiscoveryFailure.Stage) throws -> URL? {
+        guard !href.isEmpty else { return nil }
+        return try genericHref(href, responseURL: responseURL, allowedOrigin: allowedOrigin, stage: stage).requestURL
     }
 
     func discover(address: NextcloudServerAddress, credentials: CalDAVClient.Credentials) async throws -> CalDAVDiscoveryResult {
@@ -47,12 +171,19 @@ struct CalDAVDiscovery {
             let response: DAVDiscoveryResponse
             do {
                 try await validateAccount()
-                response = try await client.discoveryProperties(at: candidate, properties: ["<d:current-user-principal/>", "<c:calendar-home-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>"], depth: "0", allowedOrigin: origin, credentials: credentials, validateAttempt: attemptValidation)
+                response = try await client.discoveryProperties(at: candidate, properties: [principalProperty, homeProperty], depth: "0", allowedOrigin: origin, credentials: credentials, validateAttempt: attemptValidation)
             } catch CalDAVError.notFound { if deepestStage == .principal { lastStatus = 404 }; continue }
             catch CalDAVError.serverError(statusCode: 405) { if deepestStage == .principal { lastStatus = 405 }; continue }
             try await validateAccount()
             guard let resource = try matchingResource(response) else { continue }
-            if let status = resource.responseStatusCode { try checkStatus(status) }
+            if let status = resource.responseStatusCode {
+                // A server can return the candidate's status inside a DAV multistatus.
+                if status == 404 || status == 405 {
+                    if deepestStage == .principal { lastStatus = status }
+                    continue
+                }
+                try checkStatus(status)
+            }
             try checkProperty(resource, "current-user-principal", allowMissing: true)
             try checkProperty(resource, "calendar-home-set", namespace: caldav, allowMissing: true)
             var principal: URL?
@@ -69,7 +200,7 @@ struct CalDAVDiscovery {
                 let principalResponse: DAVDiscoveryResponse
                 do {
                     try await validateAccount()
-                    principalResponse = try await client.discoveryProperties(at: principal, properties: ["<c:calendar-home-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>"], depth: "0", allowedOrigin: origin, credentials: credentials, stage: .home, validateAttempt: attemptValidation)
+                    principalResponse = try await client.discoveryProperties(at: principal, properties: [homeProperty], depth: "0", allowedOrigin: origin, credentials: credentials, stage: .home, validateAttempt: attemptValidation)
                 } catch CalDAVError.notFound { lastStatus = 404; continue }
                 try await validateAccount()
                 guard let principalResource = try matchingResource(principalResponse, stage: .home) else { continue }
@@ -85,53 +216,123 @@ struct CalDAVDiscovery {
         throw DAVDiscoveryFailure(stage: deepestStage, method: .propfind, httpStatus: lastStatus, reason: lastStatus == 405 ? .methodNotAllowed : .metadataMissing)
     }
 
-    func refreshCalendars(homeURL: URL, allowedOrigin: URL, credentials: CalDAVClient.Credentials, principalURL: URL? = nil) async throws -> CalDAVDiscoveryResult {
+    func refreshCalendars(homeURL: URL, allowedOrigin: URL, credentials: CalDAVClient.Credentials, principalURL: URL? = nil,
+                          usesNextcloudConventions: Bool = true) async throws -> CalDAVDiscoveryResult {
         let limit = ContinuousClock.now.advanced(by: .seconds(45))
         let deadline = min(DAVDiscoveryContext.deadline ?? limit, limit)
         return try await DAVDiscoveryContext.$deadline.withValue(deadline) {
-            try await refreshCalendarsInternal(homeURL: homeURL, allowedOrigin: allowedOrigin, credentials: credentials, principalURL: principalURL)
+            try await refreshCalendarsInternal(homeURL: homeURL, allowedOrigin: allowedOrigin, credentials: credentials,
+                principalURL: principalURL, usesNextcloudConventions: usesNextcloudConventions)
         }
     }
 
-    private func refreshCalendarsInternal(homeURL: URL, allowedOrigin: URL, credentials: CalDAVClient.Credentials, principalURL: URL?) async throws -> CalDAVDiscoveryResult {
+    private func refreshCalendarsInternal(homeURL: URL, allowedOrigin: URL, credentials: CalDAVClient.Credentials,
+                                          principalURL: URL?, usesNextcloudConventions: Bool) async throws -> CalDAVDiscoveryResult {
+        var properties = collectionProperties
+        if usesNextcloudConventions {
+            properties.append("<nc:deleted-at xmlns:nc=\"http://nextcloud.com/ns\"/>")
+        }
         let listing: DAVDiscoveryResponse
         do {
             try await validateAccount()
-            listing = try await client.discoveryProperties(at: homeURL, properties: ["<d:displayname/>", "<d:resourcetype/>", "<cs:getctag xmlns:cs=\"http://calendarserver.org/ns/\"/>", "<d:sync-token/>", "<d:supported-report-set/>", "<c:supported-calendar-component-set xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>", "<x:calendar-color xmlns:x=\"http://apple.com/ns/ical/\"/>", "<d:current-user-privilege-set/>", "<nc:deleted-at xmlns:nc=\"http://nextcloud.com/ns\"/>"], depth: "1", allowedOrigin: allowedOrigin, credentials: credentials, stage: .collections, validateAttempt: attemptValidation)
+            listing = try await client.discoveryProperties(at: homeURL, properties: properties, depth: "1", allowedOrigin: allowedOrigin,
+                credentials: credentials, stage: .collections, strictPropertyEvidence: !usesNextcloudConventions,
+                validateAttempt: attemptValidation)
         } catch CalDAVError.notFound {
             throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: 404, reason: .metadataMissing)
         }
         try await validateAccount()
-        guard !listing.resources.isEmpty else { throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing) }
+        let incomplete = DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing)
+        guard !listing.resources.isEmpty else { throw incomplete }
+        var canonicalHomeAddress: DAVDiscoveryAddress?
+        if !usesNextcloudConventions {
+            guard Self.sameDiscoveryResource(homeURL, listing.responseURL) else {
+                throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .ambiguousIdentity)
+            }
+            // The server may advertise its collection with a trailing slash even if the request omitted it.
+            let homes = try listing.resources.compactMap { resource -> DAVDiscoveryAddress? in
+                let address = try genericHref(resource.href, responseURL: listing.responseURL,
+                    allowedOrigin: allowedOrigin, stage: .collections)
+                return Self.sameDiscoveryResource(address.requestURL, listing.responseURL) ? address : nil
+            }
+            guard homes.count == 1, let home = homes.first else { throw incomplete }
+            canonicalHomeAddress = home
+        }
+        let canonicalHome = canonicalHomeAddress?.requestURL ?? listing.responseURL
         var resources: [DAVXMLParser.DAVResource] = []
         var addresses: [DAVDiscoveryAddress] = []
         var seen: [URL] = []
         var foundHome = false
         for var item in listing.resources {
             try checkStatus(item.statusCode)
-            let resolved = try Self.resolveHref(item.href, responseURL: listing.responseURL, allowedOrigin: allowedOrigin, stage: .collections)
-            guard !seen.contains(where: { Self.sameResource($0, resolved.requestURL) }) else { throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing) }
+            let resolved: DAVDiscoveryAddress
+            if usesNextcloudConventions {
+                resolved = try Self.resolveHref(item.href, responseURL: canonicalHome,
+                    allowedOrigin: allowedOrigin, stage: .collections)
+            } else if let home = canonicalHomeAddress, item.href == home.rawHref {
+                resolved = home
+            } else {
+                resolved = try genericHref(item.href, responseURL: canonicalHome,
+                    allowedOrigin: allowedOrigin, stage: .collections)
+            }
+            guard !seen.contains(where: { Self.sameResource($0, resolved.requestURL) }) else { throw incomplete }
+            if !usesNextcloudConventions { try checkGenericEvidence(item, stage: .collections) }
             seen.append(resolved.requestURL)
             for status in item.propertyStatusCodes.values where status != 404 { try checkStatus(status) }
-            if Self.sameResource(resolved.requestURL, listing.responseURL) {
-                guard item.propertyStatus("resourcetype") == 200 else {
-                    throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing)
-                }
+            if Self.sameResource(resolved.requestURL, canonicalHome) {
+                guard item.propertyStatus("resourcetype") == 200,
+                      usesNextcloudConventions || item.isCollection && !item.isCalendar else { throw incomplete }
                 foundHome = true
                 continue
             }
-            guard Self.isDirectChild(resolved.requestURL, of: listing.responseURL) else {
-                throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing)
-            }
+            guard Self.isDirectChild(resolved.requestURL, of: canonicalHome) else { throw incomplete }
             try checkProperty(item, "resourcetype", allowMissing: false)
-            if item.isCalendar { try checkProperty(item, "supported-calendar-component-set", namespace: caldav, allowMissing: false) }
+            if item.isCalendar && !item.usesDefaultCalendarComponents {
+                try checkProperty(item, "supported-calendar-component-set", namespace: caldav, allowMissing: false)
+            }
+            if !usesNextcloudConventions, item.isCalendar, item.isVTODOSupported || item.usesDefaultCalendarComponents,
+               item.propertyStatus("current-user-privilege-set") == 200, item.privileges.isDisjoint(with: ["read", "all"]) {
+                throw CalDAVError.forbidden
+            }
             addresses.append(resolved)
             item.href = resolved.requestURL.absoluteString
             resources.append(item)
         }
-        guard foundHome else { throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .incompleteListing) }
-        let calendars = CalDAVClient.partitionTrashed(resources, calendarHomePath: listing.responseURL.absoluteString)
-        return CalDAVDiscoveryResult(principalURL: principalURL, calendarHomeURL: listing.responseURL, calendars: calendars, collectionAddresses: addresses)
+        guard foundHome else { throw incomplete }
+        let calendars = CalDAVClient.partitionTrashed(resources, calendarHomePath: canonicalHome.absoluteString,
+            usesNextcloudConventions: usesNextcloudConventions)
+        return CalDAVDiscoveryResult(principalURL: principalURL, calendarHomeURL: canonicalHome,
+            calendars: calendars, collectionAddresses: addresses)
+    }
+
+    private func checkGenericEvidence(_ resource: DAVXMLParser.DAVResource, stage: DAVDiscoveryFailure.Stage) throws {
+        guard resource.hrefOccurrences == 1, resource.propertyOccurrences.values.allSatisfy({ $0 == 1 }),
+              resource.currentUserPrincipalHrefCount <= 1, resource.calendarHomeHrefCount <= 1 else {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: nil, reason: .ambiguousIdentity)
+        }
+    }
+
+    private func genericHref(_ raw: String, responseURL: URL, allowedOrigin: URL,
+                             stage: DAVDiscoveryFailure.Stage) throws -> DAVDiscoveryAddress {
+        guard URL(string: raw, encodingInvalidCharacters: false) != nil else {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: nil, reason: .unsupportedResponse)
+        }
+        let address = try Self.resolveHref(raw, responseURL: responseURL, allowedOrigin: allowedOrigin, stage: stage)
+        guard let path = URLComponents(url: address.requestURL, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              CalDAVServerAddress.hasValidPath(path) else {
+            throw DAVDiscoveryFailure(stage: stage, method: .propfind, httpStatus: nil, reason: .untrustedAddress)
+        }
+        return address
+    }
+
+    /// A DAV response can confirm the collection spelling with a slash. Stored list identity
+    /// still uses the exact href advertised by the server.
+    private static func sameDiscoveryResource(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard NextcloudServerAddress.sameOrigin(lhs, rhs),
+              let left = URLComponents(url: lhs, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              let right = URLComponents(url: rhs, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return false }
+        return left == right || (!left.hasSuffix("/") && left + "/" == right)
+            || (!right.hasSuffix("/") && right + "/" == left)
     }
 
     private static func sameResource(_ lhs: URL, _ rhs: URL) -> Bool {

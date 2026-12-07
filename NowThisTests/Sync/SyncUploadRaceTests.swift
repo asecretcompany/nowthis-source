@@ -6,6 +6,93 @@ import Testing
 @Suite("Upload acknowledgement races", .serialized)
 @MainActor
 struct SyncUploadRaceTests {
+    @Test("A rejected write survives restart without retrying until the payload changes", arguments: [413, 415])
+    func rejectedWriteRetry(status: Int) async throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let account = try #require(try context.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account
+        context.insert(list)
+        let task = TaskItem(uid: "new-task", title: "First edit")
+        task.isLocalOnly = true
+        task.isDirty = true
+        task.taskList = list
+        context.insert(task)
+        try context.save()
+        SyncEngine.markCategoriesCaughtUp(listID: list.id)
+        try DAVSyncScenario.seedRecentCheckpoint(for: list, in: container)
+        let start = Date()
+        func sync(putStatus: Int, after seconds: TimeInterval = 0) async throws -> [ScriptedDAVProtocol.RecordedRequest] {
+            let date = start.addingTimeInterval(seconds)
+            try DAVSyncScenario.seedRecentCheckpoint(for: list, in: container, at: date)
+            let config = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"])
+                + [.init(status: putStatus, body: "", headers: ["ETag": "\"server\""])])
+            let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config), now: { date })
+            _ = await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: "https://" + host,
+                credentials: .init(username: "fixture", password: "fixture"), modelContainer: container, reconcileNotifications: false)
+            return ScriptedDAVProtocol.requests(host: host).filter { $0.method == "PUT" }
+        }
+        #expect(try await sync(putStatus: status).count == 1)
+        #expect(try await sync(putStatus: status).isEmpty)
+        #expect(try await sync(putStatus: status, after: 600).count == 1)
+        #expect(try await sync(putStatus: status, after: 4_200).count == 1)
+        #expect(try await sync(putStatus: status, after: 100_000).isEmpty)
+        let explicitRetry = try await SyncResourceState.ReadBackoff.$isUserRequested.withValue(true) {
+            try await sync(putStatus: status, after: 100_001)
+        }
+        #expect(explicitRetry.count == 1)
+        #expect(try await sync(putStatus: status, after: 200_000).isEmpty)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first?.isDirty == true)
+        task.title = "Corrected edit"
+        try context.save()
+        #expect(try await sync(putStatus: 201, after: 200_001).count == 1)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first?.isDirty == false)
+    }
+
+    @Test("A 413 Retry-After counts actual PUTs and survives a manual retry after relaunch")
+    func retryAfterWriteBudget() async throws {
+        let container = try DAVSyncScenario.container()
+        let context = container.mainContext
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        _ = try DAVSyncScenario.account(in: container, host: host)
+        let account = try #require(try context.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        list.account = account; context.insert(list)
+        let task = TaskItem(uid: "new-task", title: "Pending edit")
+        task.isLocalOnly = true; task.isDirty = true; task.taskList = list; context.insert(task)
+        try context.save()
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let start = Date(timeIntervalSince1970: 10_000)
+        let snapshot = try SyncPushSnapshot(task: task, calendarPath: "/one/", stamp: start)
+        func attempt(_ seconds: TimeInterval, manual: Bool = false, gate: Bool = false) async throws -> Int {
+            let date = start.addingTimeInterval(seconds)
+            let config = ScriptedDAVProtocol.install(host: host, responses: [.init(status: 413, body: "", headers: ["Retry-After": "120"])])
+            let client = CalDAVClient(configuration: config, retryPolicy: .init(maxAttempts: 1, baseDelay: 0), now: { date })
+            let admission = ServerRetryAdmission(accountID: account.id, checkDeadline: { _ in
+                if gate { throw RetryDeferredError(deadline: date.addingTimeInterval(60), httpStatusCode: 413) }
+            }, recordDeadline: { _, _ in })
+            await SyncResourceState.ReadBackoff.$isUserRequested.withValue(manual) {
+                await ServerRetryAdmission.$current.withValue(admission) {
+                    do {
+                        _ = try await SyncPushAcknowledgement.send(snapshot, with: client, baseURL: "https://" + host,
+                            credentials: .init(username: "fixture", password: "fixture"), scope: scope, now: { date }, container: container)
+                        Issue.record("Expected rejection")
+                    } catch { }
+                }
+            }
+            return ScriptedDAVProtocol.requests(host: host).filter { $0.method == "PUT" }.count
+        }
+        #expect(try await attempt(0) == 1)
+        #expect(try await attempt(30, manual: true) == 0)
+        #expect(try await attempt(600, gate: true) == 0)
+        #expect(try await attempt(600) == 1)
+        #expect(try await attempt(4_200) == 1)
+        #expect(try await attempt(100_000) == 0)
+    }
+
     @Test("Oversized mutation acknowledgement preserves pending state and conditional retry", arguments: [false, true])
     func oversizedAcknowledgement(deleting: Bool) async throws {
         let container = try DAVSyncScenario.container()

@@ -11,6 +11,20 @@ enum CalendarCollectionProofError: Error {
 struct CalendarStrongETag: Sendable, Codable, Equatable {
     let header: String
 
+    /// Task stores traditionally keep the unquoted tag. Retain the quotes when
+    /// stripping them would make a strong tag look like a weak validator.
+    static func taskStorageValue(_ header: String?) -> String {
+        guard let header else { return "" }
+        guard let strong = Self(header) else { return header }
+        let value = String(strong.header.dropFirst().dropLast())
+        return value.hasPrefix("W/") ? strong.header : value
+    }
+
+    init?(storedTaskValue value: String) {
+        guard !value.hasPrefix("W/") else { return nil }
+        self.init(value.hasPrefix("\"") ? value : "\"\(value)\"")
+    }
+
     init?(_ header: String?) {
         guard let header, header.utf8.count > 2, header.utf8.count <= 1_024,
               header.utf8.first == 34, header.utf8.last == 34,

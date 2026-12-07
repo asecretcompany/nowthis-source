@@ -9,6 +9,13 @@ enum DAVDiscoveryContext {
     @TaskLocal static var deadline: ContinuousClock.Instant?
 }
 
+/// A complete, validated multiget can contain failed members alongside good bodies.
+struct DAVPartialTaskBatch: Error, Sendable {
+    let bodies: [CalDAVClient.RemoteTask]
+    let failed: [String: Int]
+    var reportResponseStatus: Int? = 207
+}
+
 /// URLSession-based CalDAV HTTP client for Nextcloud Tasks.
 ///
 /// All operations use `async/await` and run on background threads.
@@ -55,7 +62,7 @@ actor CalDAVClient {
         /// Decided by the marker being *present*, never by whether its value parses as a date.
         /// A format we do not recognise must still keep the collection out of the user's lists.
         var isTrashed: Bool {
-            !deletedAtRaw.isEmpty || CalDAVClient.isTrashbinHref(href)
+            usesNextcloudTrash && (!deletedAtRaw.isEmpty || CalDAVClient.isTrashbinHref(href))
         }
 
         /// Best-effort deletion date, for display only. `nil` when absent or unrecognised.
@@ -64,6 +71,7 @@ actor CalDAVClient {
         /// The user's `current-user-privilege-set` on this collection. Empty when the
         /// server did not report one.
         var privileges: Set<String> = []
+        var usesNextcloudTrash = true
 
         /// Whether the user may not change this collection's tasks — typically a list
         /// shared with them read-only.
@@ -171,6 +179,7 @@ actor CalDAVClient {
     func discoveryProperties(at url: URL, properties: [String], depth: String,
                              allowedOrigin: URL, credentials: Credentials, stage: DAVDiscoveryFailure.Stage = .principal,
                              strictPropertyEvidence: Bool = false,
+                             pinRedirects: Bool = false,
                              singleAttempt: Bool = false,
                              requireExactResponse: Bool = false,
                              validateAttempt: (@Sendable () async throws -> Void)? = nil) async throws -> DAVDiscoveryResponse {
@@ -206,7 +215,7 @@ actor CalDAVClient {
                     try await validateAttempt?()
                     let result = try await Self.performRequest(request, session: session,
                         budget: budget, maxResponseBytes: maxBytes, now: clock,
-                        exactTarget: strictPropertyEvidence || requireExactResponse, allowRedirects: !requireExactResponse,
+                        exactTarget: pinRedirects || requireExactResponse, allowRedirects: !requireExactResponse,
                         discoveryOrigin: allowedOrigin,
                         validateRedirect: validateAttempt)
                     guard let http = result.1 as? HTTPURLResponse, let finalURL = http.url,
@@ -403,10 +412,11 @@ actor CalDAVClient {
     /// appearing exactly once alongside, which is what ruled out every whole-collection cause.
     static func partitionTrashed(
         _ resources: [DAVXMLParser.DAVResource],
-        calendarHomePath: String
+        calendarHomePath: String? = nil,
+        usesNextcloudConventions: Bool = true
     ) -> DiscoveredCalendars {
         let calendars = resources
-            .filter { $0.isVTODOSupported }
+            .filter { (usesNextcloudConventions || $0.isCalendar) && ($0.isVTODOSupported || $0.usesDefaultCalendarComponents) }
             .filter { $0.href != calendarHomePath } // Exclude the home itself
             .map { resource in
                 RemoteCalendar(
@@ -416,8 +426,9 @@ actor CalDAVClient {
                     color: resource.calendarColor,
                     syncToken: resource.syncToken,
                     supportsSyncCollection: resource.supportsSyncCollection,
-                    deletedAtRaw: resource.deletedAt,
-                    privileges: resource.privileges
+                    deletedAtRaw: usesNextcloudConventions ? resource.deletedAt : "",
+                    privileges: resource.privileges,
+                    usesNextcloudTrash: usesNextcloudConventions
                 )
             }
 
@@ -427,13 +438,39 @@ actor CalDAVClient {
         )
     }
 
-    /// Whether an href sits under a `trashbin` path segment.
+    /// Whether an href uses one of Nextcloud's known trash collection layouts.
     ///
-    /// Belt and braces beside the `deleted-at` marker: the reporting user's server could not be
-    /// inspected, so which of the two shapes Nextcloud used there is unconfirmed. Matched as a
-    /// whole path segment, so a user's own calendar named "trashbin-archive" is untouched.
+    /// This is only a fallback beside the explicit `deleted-at` marker. Restricting the match to
+    /// a `remote.php/dav` path prevents a generic DAV deployment prefix, hostname, username, or
+    /// calendar named `trashbin` from being mistaken for Nextcloud's trash. Split raw path
+    /// segments before percent-decoding so an encoded slash remains inside its original segment.
     static func isTrashbinHref(_ href: String) -> Bool {
-        href.split(separator: "/").contains { $0.lowercased() == "trashbin" }
+        guard let components = URLComponents(string: href), !components.percentEncodedPath.isEmpty else {
+            return false
+        }
+        var encodedPath = components.percentEncodedPath[...]
+        if encodedPath.first == "/" { encodedPath = encodedPath.dropFirst() }
+        if encodedPath.last == "/" { encodedPath = encodedPath.dropLast() }
+        guard !encodedPath.isEmpty else { return false }
+        let rawSegments = encodedPath
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard rawSegments.allSatisfy({ !$0.isEmpty }) else { return false }
+        var segments: [String] = []
+        segments.reserveCapacity(rawSegments.count)
+        for rawSegment in rawSegments {
+            guard let segment = rawSegment.removingPercentEncoding else { return false }
+            segments.append(segment)
+        }
+        guard let dav = segments.indices.dropLast().first(where: {
+            segments[$0] == "remote.php" && segments[segments.index(after: $0)] == "dav"
+        }) else { return false }
+
+        let afterDAV = Array(segments.dropFirst(dav + 2))
+        if afterDAV.first == "trashbin" { return afterDAV.count > 1 }
+        return afterDAV.count > 3
+            && afterDAV[0] == "calendars"
+            && afterDAV[2] == "trashbin"
     }
 
     /// Parses a `deleted-at` value **for display only**.
@@ -473,22 +510,24 @@ actor CalDAVClient {
           <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter>
         </c:calendar-query>
         """
+        SyncLog.current?.record(.report(.inventory))
         let (data, response) = try await sendDAVRequest(method: "REPORT", url: scope.collectionURL.absoluteString,
             body: body, credentials: credentials, depth: "1")
-        guard (response as? HTTPURLResponse)?.statusCode == 207 else { throw CalDAVError.invalidResponse }
-        let resources = try DAVXMLParser().parse(data: data)
-        var seen: Set<String> = []
-        var result: [RemoteResource] = []
-        for resource in resources {
-            let href = try scope.href(resource.href, allowCollection: true)
-            guard seen.insert(href).inserted else { throw CalDAVError.invalidResponse }
-            try Self.requireSuccessfulResponse(resource)
-            if scope.isCollection(href) { continue }
-            try Self.requireProperty("getetag", in: resource)
-            guard !resource.etag.isEmpty else { throw CalDAVError.invalidResponse }
-            result.append(RemoteResource(href: href, etag: resource.etag))
+        return try Self.validateTaskReport(response, stage: .inventory) {
+            let resources = try DAVXMLParser().parse(data: data)
+            var seen: Set<String> = []
+            var result: [RemoteResource] = []
+            for resource in resources {
+                let href = try scope.href(resource.href, allowCollection: true)
+                guard seen.insert(href).inserted else { throw CalDAVError.invalidResponse }
+                try Self.requireSuccessfulResponse(resource)
+                if scope.isCollection(href) { continue }
+                try Self.requireProperty("getetag", in: resource)
+                guard !resource.etag.isEmpty else { throw CalDAVError.invalidResponse }
+                result.append(RemoteResource(href: href, etag: resource.etag))
+            }
+            return result
         }
-        return result
     }
 
     /// The caller chooses batches of at most 100. Every requested href must
@@ -499,6 +538,60 @@ actor CalDAVClient {
         hrefs: [String],
         credentials: Credentials
     ) async throws -> [RemoteTask] {
+        do {
+            let members = try await fetchMultigetMembers(baseURL: baseURL, calendarPath: calendarPath,
+                hrefs: hrefs, credentials: credentials, includeBodies: true)
+            return members.map { original, resource in
+                RemoteTask(href: original, etag: resource.etag, icsData: resource.calendarData)
+            }
+        } catch CalDAVError.serverError(statusCode: 413) where hrefs.count == 1 {
+            // A proxy may reject the REPORT request body. Read that same member
+            // once without a request body, subject to the normal response byte cap.
+            let scope = try DAVCollectionScope(baseURL: baseURL, calendarPath: calendarPath)
+            let path = try scope.href(hrefs[0])
+            let member: RemoteTask
+            do {
+                member = try await fetchTask(baseURL: baseURL, taskPath: path, credentials: credentials)
+            } catch let error as CalDAVError {
+                // fetchTask pins the GET to this member. A refusal here carries
+                // evidence about this member only, even when the scan listed it.
+                let status: Int
+                switch error {
+                case .forbidden: status = 403
+                case .notFound: status = 404
+                case .serverError(statusCode: 410): status = 410
+                default: throw error
+                }
+                throw DAVPartialTaskBatch(bodies: [], failed: [hrefs[0]: status], reportResponseStatus: nil)
+            }
+            guard !member.etag.isEmpty, !member.icsData.isEmpty else { throw CalDAVError.invalidResponse }
+            return [RemoteTask(href: hrefs[0], etag: member.etag, icsData: member.icsData)]
+        }
+    }
+
+    /// A top-level failure or a failed property cannot attest that a member is gone.
+    func confirmedMissingTaskHrefs(baseURL: String, calendarPath: String, hrefs: [String],
+                                   credentials: Credentials) async throws -> Set<String> {
+        let members = try await fetchMultigetMembers(baseURL: baseURL, calendarPath: calendarPath,
+            hrefs: hrefs, credentials: credentials, includeBodies: false)
+        var missing = Set<String>()
+        for (href, resource) in members {
+            guard resource.hrefOccurrences == 1 else { throw CalDAVError.invalidResponse }
+            if let status = resource.responseStatusCode {
+                guard (status == 404 || status == 410), resource.propstatStatusCodes.isEmpty else {
+                    throw CalDAVError.invalidResponse
+                }
+                missing.insert(href)
+            } else {
+                guard resource.uniquePropertyStatus("getetag") == 200, !resource.etag.isEmpty,
+                      resource.propstatStatusCodes.allSatisfy({ $0 == 200 }) else { throw CalDAVError.invalidResponse }
+            }
+        }
+        return missing
+    }
+
+    private func fetchMultigetMembers(baseURL: String, calendarPath: String, hrefs: [String],
+        credentials: Credentials, includeBodies: Bool) async throws -> [(String, DAVXMLParser.DAVResource)] {
         guard hrefs.count <= 100 else { throw CalDAVError.invalidResponse }
         let scope = try DAVCollectionScope(baseURL: baseURL, calendarPath: calendarPath)
         var requested: [String: String] = [:]
@@ -510,27 +603,54 @@ actor CalDAVClient {
         let body = """
         <?xml version="1.0" encoding="UTF-8"?>
         <c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-          <d:prop><d:getetag/><c:calendar-data/></d:prop>
+          <d:prop><d:getetag/>\(includeBodies ? "<c:calendar-data/>" : "")</d:prop>
           \(hrefs.map { "<d:href>\(Self.xmlEscape($0))</d:href>" }.joined(separator: "\n  "))
         </c:calendar-multiget>
         """
+        SyncLog.current?.record(.report(.download))
         let (data, response) = try await sendDAVRequest(method: "REPORT", url: scope.collectionURL.absoluteString,
-            body: body, credentials: credentials, depth: "1")
-        guard (response as? HTTPURLResponse)?.statusCode == 207 else { throw CalDAVError.invalidResponse }
-        let resources = try DAVXMLParser().parse(data: data)
-        var seen: Set<String> = []
-        var result: [RemoteTask] = []
-        for resource in resources {
-            let href = try scope.href(resource.href)
-            guard let original = requested[href], seen.insert(href).inserted else { throw CalDAVError.invalidResponse }
-            try Self.requireSuccessfulResponse(resource)
-            try Self.requireProperty("getetag", in: resource)
-            try Self.requireProperty("calendar-data", namespace: "urn:ietf:params:xml:ns:caldav", in: resource)
-            guard !resource.etag.isEmpty, !resource.calendarData.isEmpty else { throw CalDAVError.invalidResponse }
-            result.append(RemoteTask(href: original, etag: resource.etag, icsData: resource.calendarData))
+            body: body, credentials: credentials, depth: nil, exactTarget: !includeBodies)
+        return try Self.validateTaskReport(response, stage: .download) {
+            guard includeBodies || response.url.map({ Self.isPinnedTarget($0, of: scope.collectionURL) }) == true else {
+                throw CalDAVError.invalidResponse
+            }
+            var resources = try DAVXMLParser().parse(data: data, strictPropertyEvidence: !includeBodies)
+            if includeBodies && resources.contains(where: { resource in
+                resource.responseStatusCode.map { [403, 404, 410].contains($0) } == true
+            }) {
+                // Partial acceptance requires strict evidence for every member, including
+                // the shape of the failed status, before any sibling is applied.
+                resources = try SyncLog.$current.withValue(nil) {
+                    try DAVXMLParser().parse(data: data, strictPropertyEvidence: true)
+                }
+            }
+            let members = try resources.map { resource in
+                let href = try scope.href(resource.href)
+                guard let original = requested.removeValue(forKey: href) else { throw CalDAVError.invalidResponse }
+                return (original, resource)
+            }
+            guard requested.isEmpty else { throw CalDAVError.invalidResponse }
+            if includeBodies {
+                var valid: [(String, DAVXMLParser.DAVResource)] = []
+                var failed: [String: Int] = [:]
+                for (href, resource) in members {
+                    if let status = resource.responseStatusCode, [403, 404, 410].contains(status),
+                       resource.hrefOccurrences == 1, resource.propstatStatusCodes.isEmpty {
+                        failed[href] = status
+                        continue
+                    }
+                    try Self.requireSuccessfulResponse(resource)
+                    try Self.requireProperty("getetag", in: resource)
+                    try Self.requireProperty("calendar-data", namespace: "urn:ietf:params:xml:ns:caldav", in: resource)
+                    guard !resource.etag.isEmpty, !resource.calendarData.isEmpty else { throw CalDAVError.invalidResponse }
+                    valid.append((href, resource))
+                }
+                if !failed.isEmpty {
+                    throw DAVPartialTaskBatch(bodies: valid.map { RemoteTask(href: $0.0, etag: $0.1.etag, icsData: $0.1.calendarData) }, failed: failed)
+                }
+            }
+            return members
         }
-        guard seen == Set(requested.keys) else { throw CalDAVError.invalidResponse }
-        return result
     }
 
     /// Requests one RFC 6578 page. The caller supplies a token from an accounted
@@ -552,34 +672,48 @@ actor CalDAVClient {
           <d:prop><d:getetag/></d:prop>
         </d:sync-collection>
         """
+        SyncLog.current?.record(.report(.delta))
         let (data, response) = try await sendDAVRequest(method: "REPORT", url: scope.collectionURL.absoluteString,
             body: body, credentials: credentials, depth: "0", recognizesInvalidSyncToken: true)
-        guard (response as? HTTPURLResponse)?.statusCode == 207 else { throw CalDAVError.invalidResponse }
-        let parser = DAVXMLParser()
-        let resources = try parser.parse(data: data)
-        guard !parser.syncToken.isEmpty else { throw CalDAVError.invalidResponse }
-        var seen: Set<String> = []
-        var updated: [RemoteResource] = []
-        var deleted: [String] = []
-        var hasMore = false
-        for resource in resources {
-            let href = try scope.href(resource.href, allowCollection: true)
-            guard seen.insert(href).inserted else { throw CalDAVError.invalidResponse }
-            if scope.isCollection(href) {
-                // A collection 507 inside 207 is the continuation sentinel.
-                guard resource.responseStatusCode == 507 else { throw CalDAVError.invalidResponse }
-                hasMore = true
-            } else if resource.responseStatusCode == 404 {
-                deleted.append(href)
-            } else {
-                try Self.requireSuccessfulResponse(resource)
-                try Self.requireProperty("getetag", in: resource)
-                guard !resource.etag.isEmpty else { throw CalDAVError.invalidResponse }
-                updated.append(RemoteResource(href: href, etag: resource.etag))
+        return try Self.validateTaskReport(response, stage: .inventory) {
+            let parser = DAVXMLParser()
+            let resources = try parser.parse(data: data)
+            guard !parser.syncToken.isEmpty else { throw CalDAVError.invalidResponse }
+            var seen: Set<String> = []
+            var updated: [RemoteResource] = []
+            var deleted: [String] = []
+            var hasMore = false
+            for resource in resources {
+                let href = try scope.href(resource.href, allowCollection: true)
+                guard seen.insert(href).inserted else { throw CalDAVError.invalidResponse }
+                if scope.isCollection(href) {
+                    // A collection 507 inside 207 is the continuation sentinel.
+                    guard resource.responseStatusCode == 507 else { throw CalDAVError.invalidResponse }
+                    hasMore = true
+                } else if resource.responseStatusCode == 404 {
+                    deleted.append(href)
+                } else {
+                    try Self.requireSuccessfulResponse(resource)
+                    try Self.requireProperty("getetag", in: resource)
+                    guard !resource.etag.isEmpty else { throw CalDAVError.invalidResponse }
+                    updated.append(RemoteResource(href: href, etag: resource.etag))
+                }
             }
+            guard !hasMore || parser.syncToken != syncToken else { throw CalDAVError.invalidResponse }
+            return SyncDeltaPage(resources: updated, deletedHrefs: deleted, nextToken: parser.syncToken, hasMore: hasMore)
         }
-        guard !hasMore || parser.syncToken != syncToken else { throw CalDAVError.invalidResponse }
-        return SyncDeltaPage(resources: updated, deletedHrefs: deleted, nextToken: parser.syncToken, hasMore: hasMore)
+    }
+
+    /// Attach the actual HTTP status only after the request produced a response.
+    private static func validateTaskReport<Value>(_ response: URLResponse, stage: SyncFailure.TaskImportStage,
+                                                  _ validate: () throws -> Value) throws -> Value {
+        guard let http = response as? HTTPURLResponse else { throw CalDAVError.invalidResponse }
+        do {
+            guard http.statusCode == 207 else { throw CalDAVError.invalidResponse }
+            return try validate()
+        } catch let error as CalDAVError {
+            throw SyncFailure.TaskReportError(stage: stage, responseStatus: http.statusCode, underlying: error)
+        }
     }
 
     private static func requireSuccessfulResponse(_ resource: DAVXMLParser.DAVResource) throws {
@@ -683,7 +817,9 @@ actor CalDAVClient {
     func fetchTask(
         baseURL: String,
         taskPath: String,
-        credentials: Credentials
+        credentials: Credentials,
+        requireStrongETag: Bool = false,
+        validateAttempt: (@Sendable () async throws -> Void)? = nil
     ) async throws -> RemoteTask {
         let url = try resolveURL(baseURL: baseURL, path: taskPath)
 
@@ -692,15 +828,22 @@ actor CalDAVClient {
             url: url,
             body: nil,
             credentials: credentials,
-            depth: nil, exactTarget: true
+            depth: nil, exactTarget: true, validateAttempt: validateAttempt
         )
 
-        guard let httpResponse = response as? HTTPURLResponse else {
+        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw CalDAVError.invalidResponse
         }
 
-        let etag = (httpResponse.value(forHTTPHeaderField: "ETag") ?? "")
-            .replacingOccurrences(of: "\"", with: "")
+        let header = httpResponse.value(forHTTPHeaderField: "ETag")
+        if requireStrongETag, CalendarStrongETag(header) == nil {
+            guard let header else { throw SyncFailure.DeletionRecoveryIssue.missingETag }
+            if header.hasPrefix("W/"), CalendarStrongETag(String(header.dropFirst(2))) != nil {
+                throw SyncFailure.DeletionRecoveryIssue.weakETag
+            }
+            throw SyncFailure.DeletionRecoveryIssue.invalidETag
+        }
+        let etag = CalendarStrongETag.taskStorageValue(header)
 
         guard let icsString = String(data: data, encoding: .utf8) else {
             throw CalDAVError.invalidResponse
@@ -734,7 +877,7 @@ actor CalDAVClient {
             throw CalDAVError.invalidURL
         }
 
-        var request = URLRequest(url: requestURL)
+        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "PUT"
         request.setValue(credentials.basicAuthHeader, forHTTPHeaderField: "Authorization")
         request.setValue("text/calendar; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -744,7 +887,10 @@ actor CalDAVClient {
         // If-None-Match pair a concurrent edit on another device is silently
         // overwritten instead of surfacing as a 412 the sync engine can resolve.
         if let existingEtag = etag {
-            request.setValue("\"\(existingEtag)\"", forHTTPHeaderField: "If-Match")
+            guard let strong = CalendarStrongETag(storedTaskValue: existingEtag) else {
+                throw SyncResourceState.Hold.needsRevalidation
+            }
+            request.setValue(strong.header, forHTTPHeaderField: "If-Match")
         } else {
             request.setValue("*", forHTTPHeaderField: "If-None-Match")
         }
@@ -752,7 +898,7 @@ actor CalDAVClient {
         let budget = runBudget ?? BackgroundRunBudget.current
         return try await withRetry(policy: retryPolicy, deadline: budget == nil ? retryDeadline : nil, runBudget: budget, now: now, jitter: jitter, sleep: sleep) { [request, session, now, budget, maxResponseBytes] in
             try await validateAttempt?()
-            let (_, response) = try await Self.performRequest(request, session: session, budget: budget,
+            let (data, response) = try await Self.performRequest(request, session: session, budget: budget,
                 maxResponseBytes: maxResponseBytes, now: now, exactTarget: true, validateRedirect: validateAttempt)
 
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -761,8 +907,7 @@ actor CalDAVClient {
 
             switch httpResponse.statusCode {
             case 200, 201, 204:
-                let newEtag = (httpResponse.value(forHTTPHeaderField: "ETag") ?? "")
-                    .replacingOccurrences(of: "\"", with: "")
+                let newEtag = CalendarStrongETag.taskStorageValue(httpResponse.value(forHTTPHeaderField: "ETag"))
                 return newEtag
             case 401:
                 throw CalDAVError.unauthorized
@@ -770,10 +915,15 @@ actor CalDAVClient {
                 throw CalDAVError.forbidden
             case 429:
                 throw CalDAVError.rateLimited(retryAfter: nil)
+            case 415:
+                if let log = SyncLog.current {
+                    log.record(.unsupportedCalendarMediaType(precondition: SyncLog.davPrecondition(from: data)))
+                    if let detail = SyncLog.sabreDetail(from: data) { log.record(.sabreRejection(detail)) }
+                }
+                throw CalDAVError.serverError(statusCode: 415)
             case 412:
                 // Precondition Failed — the resource was modified on the server
-                let serverEtag = (httpResponse.value(forHTTPHeaderField: "ETag") ?? "")
-                    .replacingOccurrences(of: "\"", with: "")
+                let serverEtag = CalendarStrongETag.taskStorageValue(httpResponse.value(forHTTPHeaderField: "ETag"))
                 throw CalDAVError.conflict(etag: serverEtag.isEmpty ? nil : serverEtag)
             default:
                 throw CalDAVError.serverError(statusCode: httpResponse.statusCode)
@@ -804,12 +954,17 @@ actor CalDAVClient {
             throw CalDAVError.invalidURL
         }
 
-        var request = URLRequest(url: requestURL)
+        // URLSession can add a cached If-None-Match after a GET of this URL.
+        // A task DELETE must use only its explicit If-Match precondition.
+        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "DELETE"
         request.setValue(credentials.basicAuthHeader, forHTTPHeaderField: "Authorization")
 
         if let existingEtag = etag {
-            request.setValue("\"\(existingEtag)\"", forHTTPHeaderField: "If-Match")
+            guard let strong = CalendarStrongETag(storedTaskValue: existingEtag) else {
+                throw SyncResourceState.Hold.needsRevalidation
+            }
+            request.setValue(strong.header, forHTTPHeaderField: "If-Match")
         }
 
         let budget = runBudget ?? BackgroundRunBudget.current
@@ -1025,7 +1180,7 @@ actor CalDAVClient {
                 "<x:deleted-at xmlns:x=\"http://nextcloud.com/ns\"/>",
                 "<n:creation-id xmlns:n=\"https://nowthis.app/ns/caldav\"/>"
             ], depth: "0", allowedOrigin: target, credentials: credentials, stage: .collections,
-                strictPropertyEvidence: true, validateAttempt: validateAttempt)
+                strictPropertyEvidence: true, pinRedirects: true, validateAttempt: validateAttempt)
         }
         let resource = try Self.exactPropertyResponse(response.resources, responseURL: response.responseURL, target: target)
         let deletedStatus = resource.uniquePropertyStatus("deleted-at", namespace: "http://nextcloud.com/ns")
@@ -1087,7 +1242,7 @@ actor CalDAVClient {
         if markerSucceeded && !resource.creationID.isEmpty && !markerMatches {
             throw CalendarCollectionProofError.contradictoryClaim
         }
-        if hasResourceType && (!resource.isCalendar || !resource.deletedAt.isEmpty || Self.isTrashbinHref(target.path)
+        if hasResourceType && (!resource.isCalendar || !resource.deletedAt.isEmpty || Self.isTrashbinHref(target.absoluteString)
             || markerStatus == 404 || resource.propertyStatus("creation-id", namespace: markerNamespace) == nil
             || (markerSucceeded && !markerMatches)
             || ((200..<300).contains(components ?? 0) && resource.veventComponentCount == 0)) {
@@ -1248,7 +1403,8 @@ actor CalDAVClient {
         credentials: Credentials,
         depth: String?,
         recognizesInvalidSyncToken: Bool = false,
-        exactTarget: Bool = false
+        exactTarget: Bool = false,
+        validateAttempt: (@Sendable () async throws -> Void)? = nil
     ) async throws -> (Data, URLResponse) {
         guard let request = Self.makeDAVRequest(
             method: method,
@@ -1265,22 +1421,25 @@ actor CalDAVClient {
         let budget = runBudget ?? BackgroundRunBudget.current
         do {
             return try await withRetry(policy: retryPolicy, deadline: budget == nil ? retryDeadline : nil, runBudget: budget, now: now, jitter: jitter, sleep: sleep) { [request, session, now, maxResponseBytes, budget] in
+                try await validateAttempt?()
                 let (data, response) = try await Self.performRequest(request, session: session,
-                    budget: budget, maxResponseBytes: maxResponseBytes, now: now, exactTarget: exactTarget)
+                    budget: budget, maxResponseBytes: maxResponseBytes, now: now, exactTarget: exactTarget,
+                    validateRedirect: validateAttempt)
 
                 guard let httpResponse = response as? HTTPURLResponse else {
                     throw CalDAVError.invalidResponse
                 }
 
+                if recognizesInvalidSyncToken, [403, 412].contains(httpResponse.statusCode),
+                   DAVXMLParser.isInvalidSyncTokenError(data) {
+                    throw CalDAVSyncError.invalidSyncToken
+                }
                 switch httpResponse.statusCode {
                 case 200, 201, 207:
                     return (data, response)
                 case 401:
                     throw CalDAVError.unauthorized
                 case 403:
-                    if recognizesInvalidSyncToken && DAVXMLParser.isInvalidSyncTokenError(data) {
-                        throw CalDAVSyncError.invalidSyncToken
-                    }
                     throw CalDAVError.forbidden
                 case 404:
                     throw CalDAVError.notFound
@@ -1344,9 +1503,15 @@ actor CalDAVClient {
         }
         let admission = ServerRetryAdmission.current
         let receipt = RetryAfterReceipt()
+        let log = SyncLog.current
+        let method = log.flatMap { _ in SyncLog.Method(rawValue: request.httpMethod ?? "") }
+        if let method { log?.record(.request(method)) }
         let collector = DAVResponseLimit(maxBytes: maxResponseBytes) { response in
+            if let method, let http = response as? HTTPURLResponse {
+                log?.record(.response(method, status: http.statusCode))
+            }
             guard let http = response as? HTTPURLResponse,
-                  http.statusCode == 429 || ((500...599).contains(http.statusCode) && http.statusCode != 507),
+                  http.statusCode == 413 || http.statusCode == 429 || ((500...599).contains(http.statusCode) && http.statusCode != 507),
                   let header = http.value(forHTTPHeaderField: "Retry-After"),
                   let target = http.url, let source = request.url,
                   request.value(forHTTPHeaderField: "Authorization") != nil,
@@ -1354,25 +1519,33 @@ actor CalDAVClient {
                   !exactTarget || Self.isPinnedTarget(target, of: source),
                   discoveryOrigin.map({ NextcloudServerAddress.sameOrigin(target, $0) }) ?? true else { return }
             let receivedAt = now()
-            guard let wait = RetryPolicy.retryAfter(header, now: receivedAt) else { return }
+            guard let wait = RetryPolicy.retryAfter(header, now: receivedAt),
+                  http.statusCode != 413 || wait > 0 else { return }
             let retryDeadline = wait > 0 ? receivedAt.addingTimeInterval(wait) : nil
             let error = HTTPRetryError(statusCode: http.statusCode, retryAfter: wait, retryDeadline: retryDeadline)
             if receipt.store(error), let retryDeadline {
                 admission?.retain(RetryDeferredError(deadline: retryDeadline, httpStatusCode: http.statusCode))
             }
         }
-        let result = try await DeadlineRequestExecutor.perform(deadline: deadline) {
-            try await collector.data(
-                for: request, configuration: session.configuration, session: session, validateRedirect: redirectValidator
-            ) { proposed in
-                guard allowRedirects else { return nil }
-                if exactTarget {
-                    guard let source = request.url, let destination = proposed.url,
-                          Self.isPinnedTarget(destination, of: source) else { return nil }
+        let result: (Data, URLResponse)
+        do {
+            result = try await DeadlineRequestExecutor.perform(deadline: deadline) {
+                try await collector.data(
+                    for: request, configuration: session.configuration, session: session, validateRedirect: redirectValidator
+                ) { proposed in
+                    guard allowRedirects else { return nil }
+                    if exactTarget {
+                        guard let source = request.url, let destination = proposed.url,
+                              Self.isPinnedTarget(destination, of: source) else { return nil }
+                    }
+                    return Self.makeRedirectRequest(from: request, proposed: proposed)
                 }
-                return Self.makeRedirectRequest(from: request, proposed: proposed)
             }
+        } catch {
+            if let method { log?.record(.requestFailed(method, urlErrorCode: (error as? URLError)?.errorCode)) }
+            throw error
         }
+        if let method { log?.record(.bodyReceived(method, bytes: result.0.count)) }
         // A complete retry response uses the same absolute deadline already recorded
         // at receipt. Body, cancellation and cutoff failures propagate separately.
         if let error = receipt.error { throw error }

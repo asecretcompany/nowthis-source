@@ -29,7 +29,7 @@ extension SyncScheduler {
         }, syncAfterAccountAdded: { [weak self] context in
             self?.syncAfterAccountAdded(modelContext: context)
         }, syncNow: { [weak self] context in
-            await self?.syncNow(modelContext: context)
+            await self?.syncNow(modelContext: context, userInitiated: true)
         })
     }
 }

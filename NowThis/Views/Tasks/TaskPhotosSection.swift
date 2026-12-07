@@ -58,7 +58,7 @@ struct TaskPhotosSection: View {
     }
 
     private var canEdit: Bool {
-        isLive && task.taskList?.isReadOnly != true
+        isLive && !task.isCalDAVSeriesReadOnly && task.taskList?.isReadOnly != true
     }
 
     private var photos: [TaskPhotoDisplay] {
@@ -205,7 +205,7 @@ struct TaskPhotosSection: View {
         guard isLive else { editor.photoError = .taskUnavailable; pickerItems = []; return }
         guard canEdit else { editor.photoError = .readOnly; pickerItems = []; return }
         let taskID = task.id
-        let keepOriginal = shareFullResolutionPhotos
+        let keepOriginal = shareFullResolutionPhotos && task.taskList?.account?.mode != .caldav
         editor.isImporting = true
         editor.importTask = Task { @MainActor in
             defer { editor.isImporting = false; pickerItems = []; editor.importTask = nil }
@@ -232,7 +232,7 @@ struct TaskPhotosSection: View {
         guard isLive else { editor.photoError = .taskUnavailable; return }
         guard canEdit else { editor.photoError = .readOnly; return }
         let taskID = task.id
-        let keepOriginal = shareFullResolutionPhotos
+        let keepOriginal = shareFullResolutionPhotos && task.taskList?.account?.mode != .caldav
         editor.isImporting = true
         editor.importTask = Task { @MainActor in
             defer { editor.isImporting = false; editor.importTask = nil }
@@ -420,7 +420,7 @@ struct TaskPhotoViewer: View {
     }
 
     private var canEdit: Bool {
-        livePhoto != nil && task.taskList?.isReadOnly != true
+        livePhoto != nil && !task.isCalDAVSeriesReadOnly && task.taskList?.isReadOnly != true
     }
 
     var body: some View {

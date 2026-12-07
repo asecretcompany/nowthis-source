@@ -9,6 +9,19 @@ import Foundation
 @Suite("Sync Failure Classification")
 struct SyncFailureTests {
 
+    @Test("Member diagnostics retain the actual HTTP response and request method", arguments: [false, true])
+    func memberDiagnostics(scopedGET: Bool) throws {
+        let failure = try #require(SyncFailure.from(SyncFailure.TaskReportError(stage: .download,
+            responseStatus: scopedGET ? nil : 207, underlying: .forbidden)))
+        let report = failure.supportReport()
+        if scopedGET {
+            #expect(report.contains("method=GET\nhttp=403\n"))
+            #expect(!report.contains("item-http="))
+        } else {
+            #expect(report.contains("method=REPORT\nhttp=207\nitem-http=403\n"))
+        }
+    }
+
     @Test("Discovery diagnostics preserve stage status without exporting private addresses", arguments: DAVDiscoveryFailure.Reason.allCases)
     func discoveryDiagnostics(reason: DAVDiscoveryFailure.Reason) {
         let error = DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: 404, reason: reason)
@@ -18,6 +31,35 @@ struct SyncFailureTests {
         #expect(failure?.isUserActionable == false)
         #expect(failure?.message.contains("https://") == false)
         #expect(failure?.message.contains("password") == false)
+    }
+
+    @Test("Support report includes discovery evidence and omits private banner text")
+    func reportIncludesOnlySupportMetadata() throws {
+        let discovery = DAVDiscoveryFailure(stage: .collections, method: .propfind,
+            httpStatus: 405, reason: .methodNotAllowed)
+        let failure = try #require(SyncFailure.from(discovery))
+        let report = failure.supportReport()
+        #expect(report.contains("stage=collections"))
+        #expect(report.contains("method=PROPFIND"))
+        #expect(report.contains("http=405"))
+        #expect(report.contains("reason=methodNotAllowed"))
+
+        let privateBanner = SyncFailure(category: .authentication,
+            message: "private-account@example.invalid needs to sign in", httpStatusCode: 401)
+        let privateReport = privateBanner.supportReport()
+        #expect(privateReport.contains("category=authentication"))
+        #expect(privateReport.contains("http=401"))
+        #expect(!privateReport.contains("private-account"))
+    }
+
+    @Test("Held malformed task produces safe partial-sync diagnostics")
+    func heldMalformedResourceDiagnostics() {
+        let failure = SyncFailure.heldResource(.heldMalformedResource)
+        #expect(failure.message.contains("other tasks"))
+        #expect(failure.message.contains("Sync Log"))
+        #expect(failure.supportReport().contains("reason=held-malformed-resource"))
+        #expect(!failure.supportReport().contains("https://"))
+        #expect(SyncLog.Event.failure(failure.category, reason: failure.diagnosticReason).message.contains("reason=held-malformed-resource"))
     }
 
     // MARK: - Authentication

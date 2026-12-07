@@ -44,7 +44,7 @@ enum CalendarAutoSync {
         let title = task.title
         let appleEnabled = UserDefaults.standard.bool(forKey: "appleCalendarSyncEnabled")
         let nextcloudEnabled = shouldSyncToNextcloudCalendar(task)
-        let accountIDs = accounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode != .vault }.map(\.id)
+        let accountIDs = accounts.filter { $0.modelContext != nil && !$0.isDeleted && $0.mode.supportsNextcloudServices }.map(\.id)
 
         if appleEnabled {
             do {

@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import SwiftData
+import UIKit
 
 @testable import NowThis
 
@@ -76,6 +77,355 @@ struct SyncSchedulerWidgetReloadTests {
     }
 }
 
+@Suite("Foreground sync write protection")
+@MainActor
+struct ForegroundSyncWriteProtectionTests {
+    enum Interruption: Sendable, CaseIterable {
+        case checkpointDenied, calendarMetadataDenied, expiredDuringTaskSave
+    }
+
+    @Test("Interrupted writes preserve durable progress for the next scheduled sync", arguments: Interruption.allCases)
+    func interruptedSyncRetriesFromDurableCheckpoint(_ interruption: Interruption) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = "write-admission-" + UUID().uuidString.lowercased() + ".invalid"
+        let baseURL = "https://" + host
+        let account = ServerAccount(displayName: "Fixture", serverBaseURL: baseURL, username: "fixture")
+        let list = TaskList(serverURL: "/one/", name: "Fixture", colorHex: "#007AFF")
+        let context = container.mainContext
+        context.insert(account)
+        context.insert(list)
+        list.account = account
+        try context.save()
+        SyncEngine.markCategoriesCaughtUp(listID: list.id)
+        let months = SyncPreferences.windowMonths()
+        let scope = SyncCollectionPuller.Scope(accountID: account.id, listID: list.id, historyScope: String(months))
+        let key = SyncImportCheckpoint.identity(accountID: account.id, listID: list.id,
+            baseURL: baseURL, username: "fixture", months: months)
+        try SyncImportCheckpoint.commit(.init(scope: scope, token: "old", ctag: "c1",
+            lastIntegrity: Date(), hasCompletedBaseline: true), id: key, collectionPath: "/one/", container: container)
+
+        var discovery = DAVSyncScenario.discovery(paths: ["/one/"])
+        discovery[2].body = discovery[2].body.replacingOccurrences(of: "<cs:getctag>",
+            with: "<d:supported-report-set><d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report></d:supported-report-set><d:sync-token>discovery</d:sync-token><cs:getctag>")
+        let href = "/one/0.ics"
+        let delta = DAVSyncScenario.multistatus(DAVSyncScenario.prop(href, "<d:getetag>e0</d:getetag>")
+            + "<d:sync-token>new</d:sync-token>")
+        let assertions = WriteAssertionProbe()
+        // Check the actual HTTP boundary. A foreground assertion may only span store work.
+        func checkedNetwork(_ responses: [ScriptedDAVProtocol.Response]) -> [ScriptedDAVProtocol.Response] {
+            responses.map { response in
+                var checked = response
+                checked.bodyForRequest = { _ in
+                    #expect(assertions.activeCount == 0)
+                    return response.body
+                }
+                return checked
+            }
+        }
+        let config = ScriptedDAVProtocol.install(host: host, responses: checkedNetwork(discovery + [
+            .init(body: delta), .init(body: DAVSyncScenario.tasks(count: 1))]))
+        let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+                retryPolicy: .init(maxAttempts: 1, baseDelay: 0)),
+            inboundSave: { context in
+                #expect(assertions.activeCount == 1, "The task save must already hold execution time")
+                try context.save()
+                if interruption == .expiredDuringTaskSave {
+                    assertions.expireActiveAssertion()
+                    // The assertion stays active through the admitted transaction.
+                    #expect(assertions.activeCount == 1)
+                }
+            },
+            writeAssertions: .init(begin: { expire in
+                let deny: Bool
+                switch interruption {
+                case .checkpointDenied:
+                    let store = ModelContext(container)
+                    deny = (try? SyncImportCheckpoint.accountedETags(id: key, container: container)[href]) == "e0"
+                        && (try? SyncImportCheckpoint.hierarchyPending(id: key, in: store)) == false
+                case .calendarMetadataDenied:
+                    let store = ModelContext(container)
+                    deny = (try? SyncImportCheckpoint.read(id: key, scope: scope, in: store)?.token) == "new"
+                        && (try? store.fetch(FetchDescriptor<TaskList>()).first?.lastFullPullDate) == nil
+                case .expiredDuringTaskSave:
+                    deny = false
+                }
+                return assertions.begin(denyIfArmed: deny, expire: expire)
+            },
+            end: { assertions.end($0) }))
+        var notificationFlushes = 0
+        let scheduler = SyncScheduler(syncEngine: engine,
+            keychainManager: DAVSyncScenario.keychain(accountID: account.id, password: "fixture"),
+            onWidgetReload: {}, onNotificationFlush: { _ in notificationFlushes += 1 })
+
+        await scheduler.syncNow(modelContext: context)
+        let expired = interruption == .expiredDuringTaskSave
+        let committedToken = interruption == .calendarMetadataDenied ? "new" : "old"
+        #expect(assertions.deniedCount == (expired ? 0 : 1))
+        #expect(assertions.expiredCount == (expired ? 1 : 0))
+        #expect(assertions.activeCount == 0)
+        #expect(scheduler.lastSyncDate == nil)
+        #expect(notificationFlushes == 0)
+        #expect(try SyncImportCheckpoint.read(id: key, scope: scope, in: ModelContext(container))?.token == committedToken)
+        #expect(try SyncImportCheckpoint.accountedETags(id: key, container: container) == (expired ? [:] : [href: "e0"]))
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first?.lastFullPullDate == nil)
+        let original = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first?.id)
+
+        assertions.disarm()
+        _ = ScriptedDAVProtocol.install(host: host, responses: checkedNetwork(discovery + [.init(body: delta)]))
+        await scheduler.syncNow(modelContext: context)
+        let report = try #require(ScriptedDAVProtocol.requests(host: host).first { $0.method == "REPORT" })
+        #expect(String(decoding: report.body, as: UTF8.self).contains("<d:sync-token>\(committedToken)</d:sync-token>"))
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).map(\.id) == [original])
+        #expect(try SyncImportCheckpoint.read(id: key, scope: scope, in: ModelContext(container))?.token == "new")
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first?.lastFullPullDate != nil)
+        #expect(assertions.activeCount == 0)
+        #expect(scheduler.lastSyncDate != nil)
+        #expect(notificationFlushes == 1)
+    }
+
+    private final class WriteAssertionProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isArmed = true
+        private var serial = 0
+        private var denied = 0
+        private var expired = 0
+        private var active: [UIBackgroundTaskIdentifier: SyncStoreWriteAdmission.Operations.Expiration] = [:]
+
+        var deniedCount: Int { lock.withLock { denied } }
+        var expiredCount: Int { lock.withLock { expired } }
+        var activeCount: Int { lock.withLock { active.count } }
+
+        func begin(denyIfArmed: Bool, expire: @escaping SyncStoreWriteAdmission.Operations.Expiration) -> UIBackgroundTaskIdentifier {
+            lock.withLock {
+                if isArmed && denyIfArmed {
+                    denied += 1
+                    return .invalid
+                }
+                serial += 1
+                let identifier = UIBackgroundTaskIdentifier(rawValue: serial)
+                active[identifier] = expire
+                return identifier
+            }
+        }
+
+        @MainActor
+        func expireActiveAssertion() {
+            let expire: SyncStoreWriteAdmission.Operations.Expiration? = lock.withLock {
+                guard isArmed, let expire = active.values.first else { return nil }
+                expired += 1
+                return expire
+            }
+            expire?()
+        }
+
+        func end(_ identifier: UIBackgroundTaskIdentifier) {
+            let removed = lock.withLock { active.removeValue(forKey: identifier) }
+            #expect(removed != nil)
+        }
+
+        func disarm() { lock.withLock { isArmed = false } }
+    }
+}
+
+@Suite("Opt-in Sync Log")
+@MainActor
+struct SyncLogIntegrationTests {
+    @Test("A user refresh during an automatic run retries held work once with recording off")
+    func manualRetryFollowsAutomaticRun() async throws {
+        let container = try DAVSyncScenario.container()
+        let entered = ScriptedDAVProtocol.Gate()
+        let release = ScriptedDAVProtocol.Gate()
+        var manualPasses: [Bool] = []
+        let scheduler = SyncScheduler(onWidgetReload: {}, onNotificationFlush: { _ in
+            manualPasses.append(SyncResourceState.ReadBackoff.isUserRequested)
+            if manualPasses.count == 1 { entered.release(); await release.wait() }
+        })
+        let automatic = Task { await scheduler.syncNow(modelContext: container.mainContext) }
+        await entered.wait()
+        let resume = Task { release.release() }
+        await scheduler.commands.syncNow(container.mainContext)
+        await automatic.value
+        await resume.value
+        #expect(manualPasses == [false, true])
+        #expect(scheduler.lastSyncLog == nil)
+    }
+    @Test("PUT 415 log records only the typed server precondition")
+    func putUnsupportedMediaTypeDiagnostics() async throws {
+        let host = "private-415-" + UUID().uuidString.lowercased() + ".invalid"
+        let body = "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><c:supported-calendar-data/><d:responsedescription>secret response</d:responsedescription></d:error>"
+        let config = ScriptedDAVProtocol.install(host: host, responses: [.init(status: 415, body: body)])
+        let client = CalDAVClient(configuration: config)
+        let log = SyncLog()
+        await SyncLog.$current.withValue(log) {
+            do {
+                _ = try await client.putTask(baseURL: "https://" + host, taskPath: "/private-task.ics", icsData: "private task data", etag: nil, credentials: CalDAVClient.Credentials(username: "private-user", password: "private-password"))
+                Issue.record("Expected HTTP 415")
+            } catch { }
+        }
+        let report = log.report()
+        #expect(report.contains("method=PUT http=415"))
+        #expect(report.contains("request-content-type=text/calendar"))
+        #expect(report.contains("precondition=supported-calendar-data"))
+        for secret in [host, "/private-task.ics", "private task data", "private-user", "private-password", "secret response"] {
+            #expect(!report.contains(secret))
+        }
+    }
+
+    @Test("Sabre 415 diagnostics only classify exact allowlisted fields")
+    func sabreUnsupportedMediaTypeDiagnostics() async throws {
+        let exception = "Sabre\\DAV\\Exception\\UnsupportedMediaType"
+        let message = "Validation error in iCalendar: The value type (DATE or DATE-TIME) must be identical for DUE and DTSTART"
+        for (payloadException, payloadMessage, expectedClass, expectedValidation) in [
+            (exception, message, true, true),
+            (exception, message + " private secret", true, false),
+            (exception + " private secret", message, false, false)
+        ] {
+            let host = "sabre-415-" + UUID().uuidString.lowercased() + ".invalid"
+            let xml = "<d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\"><s:exception>" + payloadException + "</s:exception><s:message>" + payloadMessage + "</s:message></d:error>"
+            let config = ScriptedDAVProtocol.install(host: host, responses: [.init(status: 415, body: xml)])
+            let client = CalDAVClient(configuration: config)
+            let log = SyncLog()
+            await SyncLog.$current.withValue(log) {
+                _ = try? await client.putTask(baseURL: "https://" + host, taskPath: "/private.ics", icsData: "private task", etag: nil, credentials: .init(username: "private-user", password: "private-password"))
+            }
+            let report = log.report()
+            #expect(report.contains("server-error=sabre-unsupported-media-type") == expectedClass)
+            #expect(report.contains("validation=due-dtstart-value-type-mismatch") == expectedValidation)
+            for secret in [host, "private.ics", "private task", "private-user", "private-password", "private secret", message, exception] {
+                #expect(!report.contains(secret))
+            }
+        }
+    }
+
+    @Test("Sabre diagnostics reject malformed, nested and ambiguous error fields")
+    func sabreDiagnosticsRejectAmbiguousFields() {
+        let exception = "Sabre\\DAV\\Exception\\UnsupportedMediaType"
+        let start = "<d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\">"
+        for xml in [
+            start + "<s:exception>" + exception,
+            start + "<s:exception>" + exception + "<x/></s:exception></d:error>",
+            start + "<s:exception>" + exception + "</s:exception><s:exception>" + exception + "</s:exception></d:error>",
+            "<!DOCTYPE d:error [<!ENTITY x \"secret\">]>" + start + "<s:exception>" + exception + "</s:exception></d:error>",
+            start + "<s:exception>" + exception + "</s:exception>" + String(repeating: "x", count: 17 * 1024) + "</d:error>"
+        ] {
+            #expect(SyncLog.sabreDetail(from: Data(xml.utf8))?.error == nil)
+        }
+    }
+
+    @Test("PUT 415 does not infer a precondition from arbitrary or malformed XML")
+    func putUnsupportedMediaTypeUnknownDetail() async throws {
+        for body in ["<html>supported-calendar-data</html>", "<d:error xmlns:d=\"DAV:\"><x:supported-calendar-data xmlns:x=\"urn:wrong\"/></d:error>", "<d:error xmlns:d=\"DAV:\"><broken>",
+                     "<!DOCTYPE d:error [<!ENTITY x \"hello\">]><d:error xmlns:d=\"DAV:\">&x;</d:error>",
+                     "<d:error xmlns:d=\"DAV:\">" + String(repeating: "x", count: 17 * 1024) + "</d:error>"] {
+            let host = "unknown-415-" + UUID().uuidString.lowercased() + ".invalid"
+            let config = ScriptedDAVProtocol.install(host: host, responses: [.init(status: 415, body: body)])
+            let client = CalDAVClient(configuration: config)
+            let log = SyncLog()
+            await SyncLog.$current.withValue(log) {
+                _ = try? await client.putTask(baseURL: "https://" + host, taskPath: "/task.ics", icsData: "data", etag: nil, credentials: CalDAVClient.Credentials(username: "u", password: "p"))
+            }
+            #expect(log.report().contains("request-content-type=text/calendar"))
+            #expect(!log.report().contains("precondition="))
+        }
+    }
+
+    @Test("Copy puts the entire multiline sync report on the clipboard as one item")
+    func copyFullLogToClipboard() {
+        let pasteboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+        pasteboard.string = "Previous clipboard contents"
+        let report = "NowThis sync log v1\nrequest method=REPORT\n\nresponse http=207\nsync-finish result=partial"
+
+        SyncLogView.copy(report, to: pasteboard)
+
+        #expect(pasteboard.string == report)
+        #expect(pasteboard.numberOfItems == 1)
+    }
+
+    @Test("The trace keeps recent entries and discards any events after recording is disabled")
+    func traceBoundsAndClearsEvents() {
+        let log = SyncLog(capacity: 2)
+        log.record(.started)
+        log.record(.request(.report))
+        log.record(.finished(.completed))
+        let report = log.report()
+        #expect(report.contains("earlier-events-omitted=1"))
+        #expect(!report.contains("sync-start"))
+        #expect(report.contains("request method=REPORT"))
+        #expect(report.contains("sync-finish result=completed"))
+
+        log.discard()
+        log.record(.request(.propfind))
+        let discarded = log.report()
+        #expect(!discarded.contains("request method="))
+        #expect(!discarded.contains("earlier-events-omitted"))
+    }
+
+    @Test("Only an opted-in manual sync records its full sanitized timeline")
+    func manualSyncRecordsSanitizedTimeline() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = "private-sync-log-" + UUID().uuidString.lowercased() + ".invalid"
+        let keychain = KeychainManager(service: "nowthis.sync-log." + UUID().uuidString)
+        let manager = AccountManager(modelContext: container.mainContext, keychainManager: keychain)
+        let account = try await manager.addNextcloudAccount(displayName: "Private Account Title",
+            serverURL: "https://" + host, username: "private-user", password: "private-password")
+        let accountID = account.id
+        let member = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let inventory = ScriptedDAVProtocol.Response(body: DAVSyncScenario.manifest(count: 1))
+        let responses = [ScriptedDAVProtocol.Response(status: 503, body: "Private response body")]
+            + DAVSyncScenario.discovery(paths: ["/one/"])
+            + [inventory, .init(body: DAVSyncScenario.multistatus(member)), inventory]
+        let config = ScriptedDAVProtocol.install(host: host, responses: responses)
+        let scheduler = SyncScheduler(syncEngine: SyncEngine(calDAVClient: CalDAVClient(configuration: config,
+            retryPolicy: .init(maxAttempts: 2, baseDelay: 0))), keychainManager: keychain,
+            onWidgetReload: {}, onNotificationFlush: { _ in })
+
+        await scheduler.syncNow(modelContext: container.mainContext, userInitiated: true)
+        #expect(scheduler.lastSyncLog == nil)
+
+        scheduler.isSyncLogEnabled = true
+        _ = ScriptedDAVProtocol.install(host: host, responses: responses)
+        await scheduler.syncNow(modelContext: container.mainContext)
+        #expect(scheduler.lastSyncLog == nil)
+
+        // Pull-to-refresh explicitly retries the held member even though its ETag is unchanged.
+        _ = ScriptedDAVProtocol.install(host: host, responses: responses)
+        await scheduler.syncNow(modelContext: container.mainContext, userInitiated: true)
+        let log = try #require(scheduler.lastSyncLog)
+        #expect(log.contains("sync-start"))
+        #expect(log.contains("request method=PROPFIND"))
+        #expect(log.contains("response method=PROPFIND http=503"))
+        #expect(log.contains("retry attempt=2"))
+        #expect(log.contains("response method=REPORT http=207"))
+        #expect(log.contains("item-http=404=1"))
+        #expect(log.contains("sync-error category=unknown reason=resource-failure"))
+        #expect(log.contains("sync-finish result=partial"))
+        for privateValue in [host, "Private Account Title", "private-user", "private-password",
+                             "/one/0.ics", "Private response body"] {
+            #expect(!log.contains(privateValue))
+        }
+
+        _ = ScriptedDAVProtocol.install(host: host, responses: responses)
+        await scheduler.syncNow(modelContext: container.mainContext)
+        #expect(scheduler.lastSyncLog == log)
+        let recoveredInventory = ScriptedDAVProtocol.Response(body: DAVSyncScenario.manifest(count: 1)
+            .replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>e2</d:getetag>"))
+        let recoveredTasks = DAVSyncScenario.tasks(count: 1)
+            .replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>e2</d:getetag>")
+        _ = ScriptedDAVProtocol.install(host: host, responses: DAVSyncScenario.discovery(paths: ["/one/"])
+            + [recoveredInventory, .init(body: recoveredTasks)])
+        await scheduler.commands.syncNow(container.mainContext)
+        let completedLog = try #require(scheduler.lastSyncLog)
+        #expect(completedLog.contains("decode-tasks count=1"))
+        #expect(completedLog.contains("save-tasks count=1"))
+        #expect(completedLog.contains("save-complete count=1"))
+        #expect(completedLog.contains("sync-finish result=completed"))
+        scheduler.isSyncLogEnabled = false
+        #expect(scheduler.lastSyncLog == nil)
+        try await keychain.delete(for: accountID)
+    }
+}
+
 @Suite("Foreground Startup Ordering")
 struct ForegroundStartupOrderingTests {
     @Test("Foreground request starts while notification recovery is paused and recovery survives sync failure")
@@ -128,7 +478,7 @@ struct ForegroundStartupOrderingTests {
             "Foreground discovery should reach the server before notification recovery is released")
 
         let failureDeadline = ContinuousClock.now + .seconds(3)
-        while scheduler.lastSyncFailure == nil && ContinuousClock.now < failureDeadline {
+        while (scheduler.lastSyncFailure == nil || scheduler.isSyncing) && ContinuousClock.now < failureDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(!scheduler.isSyncing)
@@ -724,7 +1074,8 @@ struct SyncSchedulerEditDebounceTests {
             if passes == 1 { entered.release(); await resume.wait() }
             if passes == 2 { accountPassEntered.release(); await accountPassResume.wait() }
         }, changeDebounceSleep: { try await clock.sleep(for: $0) })
-        let run = Task { await scheduler.syncNow(modelContext: container.mainContext) }
+        scheduler.isSyncLogEnabled = true
+        let run = Task { await scheduler.syncNow(modelContext: container.mainContext, userInitiated: true) }
         defer { run.cancel(); resume.release(); accountPassResume.release(); scheduler.cancelInflightSync() }
         await entered.wait()
         scheduler.syncAfterChange(modelContext: container.mainContext)
@@ -738,6 +1089,8 @@ struct SyncSchedulerEditDebounceTests {
         accountPassResume.release()
         await run.value
         #expect(passes == 2, "Awaited syncNow includes the immediate login pass")
+        let log = try #require(scheduler.lastSyncLog)
+        #expect(log.components(separatedBy: " sync-start").count == 2, "Only the manual pass is recorded")
         #expect(!scheduler.isSyncing)
         await clock.waitForSleeps(1)
         #expect(clock.requestedDelays == [2], "The pending edit still gets its debounced pass")

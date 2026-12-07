@@ -19,6 +19,8 @@ struct TaskListView: View {
     private let lastKnownFilterName: String?
     private let retrySavedFilters: (() -> Void)?
     @Binding private var deepLinkTaskID: String?
+    @Binding private var capture: Bool
+    private let allowsCapturePresentation: Bool
     let allowsDeepLinkPresentation: Bool
     private let showsSidebarButton: Bool
     @State private var taskSheetIsActive = false
@@ -31,6 +33,9 @@ struct TaskListView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.saveErrorState) private var errorState
     @Environment(\.syncCommands) private var syncCommands
+    @AppStorage(CompactTaskRows.enabledKey) private var compactRowsEnabled = false
+    @AppStorage(CompactTaskRows.settingsKey) private var compactRowSettings = Data()
+    @State private var compactRows = CompactTaskRows.Settings()
     /// Fetches only what this screen can ever show: live roots, and — for a
     /// specific list — only that list's roots. The `#Predicate` excludes
     /// subtasks (`parentTask != nil`), soft-deleted tasks, and — for a list
@@ -47,6 +52,39 @@ struct TaskListView: View {
             return #Predicate<TaskItem> { !$0.isDeletedLocally && $0.parentTask == nil }
         }
     }
+    static func tagMatchingBranchIDs(from root: TaskItem, tagID: String) -> Set<String> {
+        let entries = TaskHierarchyTraversal.entries(from: root)
+        let validIDs = Set(entries.map(\.id))
+        var included = Set<String>()
+        for entry in entries where entry.task.tags.contains(where: { $0.id == tagID }) {
+            var current: TaskItem? = entry.task
+            while let task = current, task.modelContext != nil,
+                  validIDs.contains(task.id), included.insert(task.id).inserted {
+                current = task.parentTask
+            }
+        }
+        return included
+    }
+    @State private var selectingTasks = false
+    @State private var selectedIDs = Set<String>()
+    @Environment(\.taskBatchReceipt) private var sessionReceipt
+    @State private var batchSheet: BatchSheet?
+    @State private var batchTargets: TaskBatchSelectionSnapshot?
+    @State private var confirmedBatchEdit: TaskBatchEdit?
+    @State private var batchTag = ""
+    @State private var batchDay = Date()
+    private enum BatchSheet: Int, Identifiable {
+        case date, tag, actions
+        var id: Int { rawValue }
+        var title: LocalizedStringResource {
+            switch self {
+            case .date: "Set Due Date"
+            case .tag: "Add Tag"
+            case .actions: "Manage Quick Actions"
+            }
+        }
+    }
+
     @State private var allTasks: [TaskItem] = []
     @State private var queryRevision: UInt64 = 0
     @State private var sourceProjection = ObservedProjectionCache<SourceProjectionKey, [TaskItem]>()
@@ -63,7 +101,11 @@ struct TaskListView: View {
         let day: Date
         let locale: String
     }
-    @State private var showingQuickAdd = false
+    private struct QuickAddRequest: Identifiable {
+        let id = UUID()
+        let inlineDraft: QuickAddView.InlineDraft?
+    }
+    @State private var quickAddRequest: QuickAddRequest?
     @State private var selectedTask: SelectedTask?
     @State private var searchText = ""
     @AppStorage("taskSortOption") private var activeSort: TaskSortOption = .dueDate
@@ -91,12 +133,15 @@ struct TaskListView: View {
     init(selection: SidebarSelection, savedFilter: SavedFilterSnapshot? = nil,
          lastKnownFilterName: String? = nil, retrySavedFilters: (() -> Void)? = nil,
          deepLinkTaskID: Binding<String?> = .constant(nil),
+         capture: Binding<Bool> = .constant(false), allowsCapturePresentation: Bool = false,
          allowsDeepLinkPresentation: Bool = true, showsSidebarButton: Bool = false) {
         self.selection = selection
         self.savedFilter = savedFilter
         self.lastKnownFilterName = lastKnownFilterName
         self.retrySavedFilters = retrySavedFilters
         self._deepLinkTaskID = deepLinkTaskID
+        self._capture = capture
+        self.allowsCapturePresentation = allowsCapturePresentation
         self.allowsDeepLinkPresentation = allowsDeepLinkPresentation
         self.showsSidebarButton = showsSidebarButton
     }
@@ -106,16 +151,49 @@ struct TaskListView: View {
         selectedTask = SelectedTask(task)
     }
 
-    private func showQuickAdd() {
+    private func showQuickAdd(inlineDraft: QuickAddView.InlineDraft? = nil) {
         quickAddSheetIsActive = true
-        showingQuickAdd = true
+        quickAddRequest = QuickAddRequest(inlineDraft: inlineDraft)
+    }
+
+    private func expandInlineDraft() {
+        if creationDraft.hasPendingTask {
+            do { try creationDraft.cancelInlineAddition(in: modelContext) }
+            catch { (errorState ?? .shared).show(error); return }
+        }
+        let defaults = NewTaskDefaults.resolve(smartList: nil, rule: inlineEffectiveRule, reminderEnabled: false)
+        showQuickAdd(inlineDraft: .init(title: inlineTaskTitle, dueDate: defaults.dueDate,
+            isDueDateOnly: defaults.isDueDateOnly))
+    }
+
+    private var hasOtherPresentation: Bool {
+        batchSheet != nil || hiddenSheetIsActive || presentedHiddenTab != nil || taskSheetIsActive
+            || filterSheetIsActive || editingFilter != nil || !inlineTaskTitle.isEmpty
+            || creationDraft.hasPendingTask
+    }
+
+    private var localCaptureDisposition: TaskCaptureDisposition {
+        guard capture else { return .wait }
+        return .resolve(isReady: allowsCapturePresentation,
+            hasComposer: quickAddRequest != nil,
+            isBlocked: hasOtherPresentation || quickAddSheetIsActive)
+    }
+
+    private func routeCapture(_ disposition: TaskCaptureDisposition) {
+        switch disposition {
+        case .wait:
+            break
+        case .reuseComposer:
+            capture = false
+        case .openComposer:
+            capture = false
+            showQuickAdd()
+        }
     }
 
     private func presentPendingTaskLink() {
-        let busy = !allowsDeepLinkPresentation || quickAddSheetIsActive || showingQuickAdd
-            || hiddenSheetIsActive || presentedHiddenTab != nil || taskSheetIsActive
-            || filterSheetIsActive || editingFilter != nil
-            || !inlineTaskTitle.isEmpty || creationDraft.hasPendingTask
+        let busy = !allowsDeepLinkPresentation || quickAddSheetIsActive || quickAddRequest != nil
+            || hasOtherPresentation
         do {
             try Self.routeDeepLink(request: $deepLinkTaskID,
                 selectedTask: Binding(get: { selectedTask }, set: {
@@ -169,6 +247,27 @@ struct TaskListView: View {
                 )
             }
 
+            if selectingTasks {
+                VStack(alignment: .leading) {
+                    HStack {
+                        Text("\(selectedIDs.count) selected")
+                        Spacer()
+                        Menu("Edit") {
+                            Menu("Set Due Date") {
+                                Button("Tomorrow") { applyRelativeDay(1) }
+                                Button("Next week") { applyRelativeDay(7) }
+                                Button("Specific Date") { batchDay = Date(); presentBatchInput(.date) }
+                            }
+                            Button("Add Tag") { batchTag = ""; presentBatchInput(.tag) }
+                            PersonalQuickActionMenu(run: { applyBatch($0, ids: Array(selectedIDs)) },
+                                                    manage: { batchSheet = .actions })
+                        }.disabled(selectedIDs.isEmpty)
+                    }
+                    Text("Edits to recurring tasks apply to the entire series.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }.padding(.horizontal)
+            }
+            TaskBatchUndoBar()
             Divider().opacity(0.5)
 
             Group {
@@ -195,7 +294,9 @@ struct TaskListView: View {
                         TasksListContent(
                             tasks: tasks,
                             dataRevision: queryRevision,
-                            manualReorder: activeSort == .manually,
+                            // Filtered roots and siblings omit ranks from the full scope.
+                            manualReorder: activeSort == .manually && !selectingTasks && selectedTagID == nil,
+                            tagID: selectedTagID,
                             activeSort: activeSort,
                             ascending: ascending,
                             onSelect: selectTask,
@@ -210,6 +311,14 @@ struct TaskListView: View {
                     }
                 }
             }
+            .environment(\.compactTaskRows, compactRowsEnabled ? compactRows : nil)
+            .onChange(of: compactRowSettings, initial: true) { _, data in
+                compactRows = CompactTaskRows.Settings(data: data)
+            }
+            .environment(\.batchRowActions, BatchRowActions(selected: selectingTasks ? selectedIDs : nil,
+                toggle: { id in
+                    if !selectedIDs.insert(id).inserted { selectedIDs.remove(id) }
+                }, run: { id, edit in applyBatch(edit, ids: [id]) }, manage: { batchSheet = .actions }))
             .refreshable {
                 await syncCommands.syncNow(modelContext)
             }
@@ -233,7 +342,7 @@ struct TaskListView: View {
                     dueRuleIsSet: inlineEffectiveRule != .none,
                     onPickRule: { inlineDueOverride = $0 },
                     onSubmit: createInlineTask,
-                    onExpandTap: showQuickAdd,
+                    onExpandTap: expandInlineDraft,
                     onCancel: inlineCancellationAction
                 )
             }
@@ -313,12 +422,56 @@ struct TaskListView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "Search tasks…")
         .toolbar {
-            TaskListToolbar(onAdd: showQuickAdd)
+            ToolbarItem(placement: .topBarTrailing) {
+                if selectingTasks {
+                    Button("Cancel") { finishSelection() }
+                } else {
+                    Button { selectingTasks = true } label: {
+                        Label("Select Tasks", systemImage: "checklist")
+                    }
+                }
+            }
+            TaskListToolbar(onAdd: { showQuickAdd() })
             if let savedFilter, savedFilter.criteria != nil {
                 ToolbarItem(placement: .secondaryAction) {
                     Button { editFilter(savedFilter) } label: { Label("Edit Filter", systemImage: "pencil") }
                 }
             }
+        }
+        .sheet(item: $batchSheet, onDismiss: finishBatchPresentation) { sheet in
+            NavigationStack {
+                switch sheet {
+                case .actions:
+                    PersonalQuickActionsView().toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { batchSheet = nil } }
+                    }
+                case .date, .tag:
+                    Form {
+                        if sheet == .date {
+                            DatePicker("Due Date", selection: $batchDay, displayedComponents: .date)
+                                .datePickerStyle(.graphical)
+                        } else {
+                            TextField("Tag name", text: $batchTag)
+                        }
+                    }
+                    .navigationTitle(Text(sheet.title))
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { batchSheet = nil } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Apply") {
+                                let edit = sheet == .date ? TaskBatchEdit(dueDay: batchDay) : TaskBatchEdit(tagName: batchTag)
+                                confirmedBatchEdit = edit
+                                batchSheet = nil
+                            }.disabled(sheet == .tag && batchTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }.blocksTaskLinks()
+        }
+        .onChange(of: selection.encoded) { _, _ in finishSelection() }
+        .onChange(of: queryRevision) { _, _ in
+            guard selectingTasks, !selectedIDs.isEmpty else { return }
+            selectedIDs.formIntersection(visibleBatchIDs)
         }
         .sheet(item: $editingFilter, onDismiss: {
             filterSheetIsActive = false
@@ -326,12 +479,17 @@ struct TaskListView: View {
         }) { filter in
             FilterBuilderView(existingFilter: filter)
         }
-        .sheet(isPresented: $showingQuickAdd, onDismiss: {
+        .sheet(item: $quickAddRequest, onDismiss: {
             quickAddSheetIsActive = false
             presentPendingTaskLink()
-        }) {
+        }) { request in
             QuickAddView(defaultList: defaultTaskList, defaultSmartList: currentSmartList,
-                         explicitListID: selectedTaskListID)
+                         explicitListID: selectedTaskListID, inlineDraft: request.inlineDraft) {
+                if request.inlineDraft != nil {
+                    inlineTaskTitle = ""
+                    inlineDueOverride = nil
+                }
+            }
         }
         .sheet(item: $selectedTask, onDismiss: {
             taskSheetIsActive = false
@@ -342,6 +500,9 @@ struct TaskListView: View {
             }
         }
         .blocksTaskLinks(isActive: !inlineTaskTitle.isEmpty || creationDraft.hasPendingTask)
+        .onChange(of: localCaptureDisposition, initial: true) { _, disposition in
+            routeCapture(disposition)
+        }
         .onChange(of: deepLinkTaskID, initial: true) { _, _ in presentPendingTaskLink() }
         .onChange(of: allowsDeepLinkPresentation) { _, allowed in
             if allowed { presentPendingTaskLink() }
@@ -352,6 +513,55 @@ struct TaskListView: View {
         .onChange(of: presentedHiddenTab) { _, tab in
             if tab != nil { hiddenSheetIsActive = true }
         }
+    }
+
+    private func finishSelection() {
+        selectingTasks = false
+        selectedIDs.removeAll()
+    }
+
+    private var visibleBatchIDs: Set<String> {
+        if currentSmartList == .upcoming || currentSmartList == .overdue {
+            return Set(sectionedOccurrences.flatMap { $0.occurrences.map { $0.task.id } })
+        }
+        return Set(displayedTasks.flatMap { root in
+            if let tagID = selectedTagID { return Array(Self.tagMatchingBranchIDs(from: root, tagID: tagID)) }
+            return TaskHierarchyTraversal.entries(from: root).map(\.id)
+        })
+    }
+
+    private func presentBatchInput(_ sheet: BatchSheet) {
+        batchTargets = TaskBatchSelectionSnapshot(ids: selectedIDs, scope: selection.encoded)
+        batchSheet = sheet
+    }
+
+    private func finishBatchPresentation() {
+        let targets = batchTargets
+        batchTargets = nil
+        guard let edit = confirmedBatchEdit else { return }
+        confirmedBatchEdit = nil
+        do {
+            guard let targets else { throw TaskBatchError.changed }
+            let ids = try targets.validatedIDs(currentIDs: selectedIDs.intersection(visibleBatchIDs),
+                                               currentScope: selection.encoded)
+            applyBatch(edit, ids: ids)
+        } catch { TaskBatchEditor.report(error, to: errorState) }
+    }
+
+    private func applyRelativeDay(_ offset: Int) {
+        guard let date = Calendar.current.date(byAdding: .day, value: offset, to: Date()) else { return }
+        applyBatch(.init(dueDay: date), ids: Array(selectedIDs))
+    }
+
+    private var batchEditor: TaskBatchEditor {
+        TaskBatchEditor(context: modelContext, commands: syncCommands, errorState: errorState)
+    }
+
+    private func applyBatch(_ edit: TaskBatchEdit, ids: [String]) {
+        do {
+            if let receipt = try batchEditor.apply(taskIDs: ids, edit: edit) { sessionReceipt.wrappedValue = receipt }
+            finishSelection()
+        } catch { TaskBatchEditor.report(error, to: errorState) }
     }
 
     /// Where a title-menu tap on a destination should route to. Pure and
@@ -498,6 +708,11 @@ struct TaskListView: View {
         }
     }
 
+    private var selectedTagID: String? {
+        if case .tag(let tagID) = selection { return tagID }
+        return nil
+    }
+
     private var currentSmartList: SmartList? {
         if case .smart(let list) = selection { return list }
         return nil
@@ -564,7 +779,7 @@ struct TaskListView: View {
         case .smart(let smart): result = filterForSmartList(smart, from: result)
         case .taskList: break
         case .savedFilter: result = applyCustomFilter(to: result)
-        case .tag(let tagID): result = result.filter { $0.tags.contains(where: { $0.id == tagID }) }
+        case .tag(let tagID): result = result.filter { !Self.tagMatchingBranchIDs(from: $0, tagID: tagID).isEmpty }
         case .journals: return []
         }
         if let priorityFilter { result = result.filter { $0.priority == priorityFilter } }
@@ -907,6 +1122,7 @@ private struct TasksListContent: View {
     /// True when sorting Manually — enables long-press drag-to-reorder and
     /// disables drag-to-reparent so the two gestures don't conflict.
     let manualReorder: Bool
+    let tagID: String?
     /// The active sort/direction, threaded down so subtasks render in the same
     /// order as the root list (completed-last, manual order honored).
     let activeSort: TaskSortOption
@@ -919,6 +1135,8 @@ private struct TasksListContent: View {
 
     @Environment(\.modelContext) private var modelContext
     @Environment(\.saveErrorState) private var errorState
+    @Environment(\.compactTaskRows) private var compactRows
+    @Environment(\.defaultMinListRowHeight) private var defaultRowHeight
 
     var body: some View {
         List {
@@ -930,6 +1148,7 @@ private struct TasksListContent: View {
                     rootID: task.id,
                     dataRevision: dataRevision,
                     manualReorder: manualReorder,
+                    tagID: tagID,
                     activeSort: activeSort,
                     ascending: ascending,
                     onSelect: onSelect,
@@ -955,6 +1174,7 @@ private struct TasksListContent: View {
                 .accessibilityHidden(true)
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, compactRows == nil ? defaultRowHeight : 44)
         .animation(.easeInOut(duration: 0.3), value: tasks.count)
     }
 
@@ -1012,6 +1232,8 @@ private struct SectionedTaskListContent: View {
     @Binding var grouping: String
 
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.compactTaskRows) private var compactRows
+    @Environment(\.defaultMinListRowHeight) private var defaultRowHeight
 
     var body: some View {
         List {
@@ -1029,11 +1251,17 @@ private struct SectionedTaskListContent: View {
             ForEach(sections) { section in
                 Section {
                     ForEach(section.occurrences) { occurrence in
-                        if let data = TaskRowData(task: occurrence.task) {
-                            TaskRowView(data: data, task: occurrence.task) {
-                                onSelect(occurrence.task)
+                        if let data = TaskRowData(task: occurrence.task,
+                                                  displayedDueDate: compactRows == nil ? nil : occurrence.occurrenceDate) {
+                            Group {
+                                if compactRows == nil {
+                                    occurrenceRow(data, occurrence)
+                                        .accessibilityLabel("\(data.title), due \(occurrence.spokenDueDate())")
+                                } else {
+                                    occurrenceRow(data, occurrence)
+                                        .listRowInsets(compactTaskRowInsets)
+                                }
                             }
-                            .accessibilityLabel("\(data.title), due \(occurrence.spokenDueDate())")
                             .listRowSeparator(.hidden)
                         }
                     }
@@ -1047,6 +1275,13 @@ private struct SectionedTaskListContent: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, compactRows == nil ? defaultRowHeight : 44)
+    }
+
+    private func occurrenceRow(_ data: TaskRowData, _ occurrence: TaskOccurrence) -> some View {
+        TaskRowView(data: data, task: occurrence.task) {
+            onSelect(occurrence.task)
+        }
     }
 }
 
@@ -1057,6 +1292,7 @@ private struct TaskRootHierarchyContent: View {
     let rootID: String
     let dataRevision: UInt64
     let manualReorder: Bool
+    let tagID: String?
     let activeSort: TaskSortOption
     let ascending: Bool
     let onSelect: (TaskItem) -> Void
@@ -1078,12 +1314,14 @@ private struct TaskRootHierarchyContent: View {
     @State private var visibleTaskIDs: Set<String> = []
     @State private var projectionSort: TaskSortOption?
     @State private var projectionAscending: Bool?
+    @State private var projectionTagID: String?
     @State private var projectionTaskIdentity: ObjectIdentifier?
 
     var body: some View {
         hierarchyRows
             .onChange(of: activeSort) { _, _ in configurationChanged() }
             .onChange(of: ascending) { _, _ in configurationChanged() }
+            .onChange(of: tagID) { _, _ in configurationChanged() }
             .onChange(of: ObjectIdentifier(task)) { _, _ in configurationChanged() }
             .onChange(of: dataRevision) { _, value in
                 hierarchyState.receiveRevision(value)
@@ -1121,7 +1359,8 @@ private struct TaskRootHierarchyContent: View {
                 .onAppear { rowAppeared(entry.id) }
                 .onDisappear { visibleTaskIDs.remove(entry.id) }
         }
-        .onMove(perform: manualReorder ? { source, destination in
+        // A tag filter hides siblings, so visible offsets cannot safely reorder the full group.
+        .onMove(perform: manualReorder && tagID == nil ? { source, destination in
             // This ForEach omits the root, while the projection includes it.
             guard let move = projection?.move(from: IndexSet(source.map { $0 + 1 }), to: destination + 1),
                   let siblings = move.siblings,
@@ -1165,7 +1404,7 @@ private struct TaskRootHierarchyContent: View {
 
     private func configurationChanged() {
         guard projectionSort != activeSort || projectionAscending != ascending
-            || projectionTaskIdentity != ObjectIdentifier(task) else { return }
+            || projectionTagID != tagID || projectionTaskIdentity != ObjectIdentifier(task) else { return }
         invalidateHierarchy()
     }
 
@@ -1179,6 +1418,7 @@ private struct TaskRootHierarchyContent: View {
         guard hierarchyState.needsRefresh else { return }
         projectionSort = activeSort
         projectionAscending = ascending
+        projectionTagID = tagID
         projectionTaskIdentity = ObjectIdentifier(task)
         let collapsed = collapsedTaskIDs
         let sort = activeSort
@@ -1189,8 +1429,12 @@ private struct TaskRootHierarchyContent: View {
             // invalidate only its cache. Defer the callback until the mutation
             // has finished; Observation invokes onChange before the write.
             withObservationTracking {
-                Hierarchy(roots: [task], collapsedIDs: collapsed,
-                    isVisible: { $0.modelContext != nil && !$0.isDeletedLocally },
+                let matchingIDs = tagID.map { TaskListView.tagMatchingBranchIDs(from: task, tagID: $0) }
+                return Hierarchy(roots: [task], collapsedIDs: collapsed,
+                    isVisible: { node in
+                        node.modelContext != nil && !node.isDeletedLocally
+                            && (matchingIDs?.contains(node.id) ?? true)
+                    },
                     id: { $0.id }, orderedChildren: { parent in
                         TaskListHelpers.sortedWithCompletedLast(
                             parent.subtasks.filter { $0.modelContext != nil && !$0.isDeletedLocally },
@@ -1208,6 +1452,9 @@ private struct TaskRootHierarchyContent: View {
 /// stops at four levels while the projection preserves the full hierarchy depth.
 private struct TaskHierarchyRow: View {
     let task: TaskItem
+    @Environment(\.batchRowActions) private var batchActions
+    @Environment(\.compactTaskRows) private var compactRows
+    @Environment(\.layoutDirection) private var layoutDirection
     let progressIndex: TaskHierarchyProgressIndex<TaskItem>?
     let depth: Int
     let hasChildren: Bool
@@ -1227,11 +1474,12 @@ private struct TaskHierarchyRow: View {
                 taskRow(data: data)
             }
         }
+        .listRowInsets(compactRows == nil ? nil : compactTaskRowInsets)
     }
 
     @ViewBuilder
     private func taskRow(data: TaskRowData) -> some View {
-        if enableReparentDrag {
+        if enableReparentDrag && batchActions?.selected == nil && !data.isCalDAVSeriesReadOnly {
             paddedRow(data: data)
                 .draggable(task.id)
                 .dropDestination(for: String.self) { droppedIDs, _ in
@@ -1248,32 +1496,43 @@ private struct TaskHierarchyRow: View {
 
     private func paddedRow(data: TaskRowData) -> some View {
         HStack(spacing: 4) {
-            if hasChildren {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .animation(.easeInOut(duration: 0.2), value: isExpanded)
-                        .frame(width: 16, height: 16)
+            if compactRows == nil {
+                if hasChildren {
+                    disclosure(size: 16)
+                } else {
+                    Color.clear.frame(width: 16, height: 16)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isExpanded ? "Collapse subtasks" : "Expand subtasks")
-            } else {
-                Color.clear.frame(width: 16, height: 16)
             }
-
             TaskRowView(data: data, task: task) {
                 onSelect(task)
             }
+            if compactRows != nil && hasChildren {
+                disclosure(size: 44)
+            }
         }
-        .padding(.leading, CGFloat(TaskListHierarchyLayout.visualDepth(depth)) * 24)
+        .padding(.leading, CGFloat(TaskListHierarchyLayout.visualDepth(depth)) * (compactRows == nil ? 24 : 14))
+    }
+
+    private func disclosure(size: CGFloat) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            Image(systemName: "chevron.forward")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .rotationEffect(.degrees(isExpanded ? (layoutDirection == .rightToLeft ? -90 : 90) : 0))
+                .animation(.easeInOut(duration: 0.2), value: isExpanded)
+                .frame(width: size, height: size)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isExpanded ? "Collapse subtasks" : "Expand subtasks")
     }
 }
+
+private let compactTaskRowInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
 
 // MARK: - Smart Empty States
 
@@ -1410,5 +1669,34 @@ private struct HiddenDestinationErrorScope: ViewModifier {
         content
             .environment(\.saveErrorState, errorState)
             .errorBanner(errorState)
+    }
+}
+
+/// Displays the current scene's last task edit across task-list and Board modes.
+struct TaskBatchUndoBar: View {
+    @Environment(\.taskBatchReceipt) private var sessionReceipt
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.saveErrorState) private var errorState
+    @Environment(\.syncCommands) private var syncCommands
+
+    var body: some View {
+        if let receipt = sessionReceipt.wrappedValue {
+            HStack {
+                Text("\(receipt.count) edited")
+                Spacer()
+                Button("Undo") { undo(receipt) }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func undo(_ receipt: TaskBatchReceipt) {
+        let editor = TaskBatchEditor(context: modelContext, commands: syncCommands, errorState: errorState)
+        do {
+            try editor.undo(receipt)
+            sessionReceipt.wrappedValue = nil
+        } catch {
+            TaskBatchEditor.report(error, to: errorState)
+        }
     }
 }

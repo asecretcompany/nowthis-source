@@ -79,6 +79,15 @@ struct SyncCollectionPullerTests {
         #expect(result?.token == "next")
     }
 
+    @Test("A restored ETag is fetched when a different revision is held")
+    func restoredHeldRevisionIsFetched() async throws {
+        let member = CalDAVClient.RemoteResource(href: "/tasks/restored.ics", etag: "e1")
+        let transport = PullFixtureTransport(manifest: [member])
+        let store = PullFixtureStore(known: [member.href: "e1"], held: [member.href: "e2"])
+        _ = try await run(transport, store: store)
+        #expect(await transport.batches == [[member.href]])
+    }
+
     @Test("A later delta page must fetch a recreated href despite a retained same-ETag row")
     func deltaRecreationIgnoresRetainedBaseline() async throws {
         let member = CalDAVClient.RemoteResource(href: "/tasks/restored.ics", etag: "same")
@@ -284,7 +293,7 @@ struct SyncCollectionPullerTests {
         #expect(await store.checkpoints.isEmpty)
     }
 
-    @Test("Only response limits and supported 507 batch limits split adaptively", arguments: ["bytes", "507", "retry507"])
+    @Test("Request and response size limits split multi-get reads", arguments: ["bytes", "413", "507", "retry507"])
     func splitLimits(kind: String) async throws {
         let transport = PullFixtureTransport(manifest: resources(5), batchLimit: 2, limitKind: kind)
         let store = PullFixtureStore()
@@ -293,12 +302,36 @@ struct SyncCollectionPullerTests {
         #expect(await store.events == ["bodies:2", "bodies:1", "bodies:2", "manifest:5", "checkpoint:discovery"])
     }
 
+    @Test("A persistent singleton 413 still imports every healthy sibling and preserves the cursor")
+    func isolated413() async throws {
+        let members = resources(104)
+        let transport = PullFixtureTransport(manifest: members, limitKind: "413", oversizedHref: members[0].href)
+        let store = PullFixtureStore()
+        await #expect(throws: (any Error).self) { try await run(transport, store: store) }
+        #expect(await store.known.count == 103)
+        #expect(await store.known[members[0].href] == nil)
+        #expect(await store.checkpoints.isEmpty)
+        #expect(await store.manifests.isEmpty)
+    }
+
+    @Test("A local singleton response limit still imports healthy siblings and preserves the cursor")
+    func isolatedLocalResponseLimit() async throws {
+        let members = resources(104)
+        let transport = PullFixtureTransport(manifest: members, oversizedHref: members[0].href)
+        let store = PullFixtureStore()
+        await #expect(throws: SyncCollectionPuller.PullError.localSizeLimitedMember) { try await run(transport, store: store) }
+        #expect(await store.known.count == 103)
+        #expect(await store.known[members[0].href] == nil)
+        #expect(await store.checkpoints.isEmpty)
+        #expect(await store.manifests.isEmpty)
+    }
+
     @Test("A single oversized resource fails partial and cannot finish the scan")
     func singleOversize() async {
         let transport = PullFixtureTransport(manifest: resources(3), batchLimit: 0)
         let store = PullFixtureStore()
         await #expect(throws: (any Error).self) { try await run(transport, store: store) }
-        #expect(await transport.batches.map { $0.count } == [3, 1])
+        #expect(await transport.batches.map { $0.count } == [3, 1, 2, 1, 1])
         #expect(await store.events.isEmpty)
     }
 
@@ -348,7 +381,7 @@ struct SyncCollectionPullerTests {
             nextToken: "unfinished", hasMore: false)
         let transport = PullFixtureTransport(pages: [.page(page)], batchLimit: 2, oversizedHref: "/tasks/4.ics")
         let store = PullFixtureStore()
-        await #expect(throws: DAVResponseLimitError.self) { try await run(transport, store: store, checkpoint: baseline()) }
+        await #expect(throws: SyncCollectionPuller.PullError.localSizeLimitedMember) { try await run(transport, store: store, checkpoint: baseline()) }
         #expect(await store.known.count == 4)
         #expect(await store.events == ["bodies:2", "bodies:1", "bodies:1"])
         #expect(await store.checkpoints.isEmpty)
@@ -474,8 +507,12 @@ private actor PullFixtureTransport: SyncCollectionPullTransport {
         if let gate, batches.count == 2 { await gate.enterAndWait() }
         if batches.count == failBatch { throw PullFixtureError.failed }
         if batchPermissionDenied { throw CalDAVError.forbidden }
-        if let oversizedHref, hrefs.contains(oversizedHref) { throw DAVResponseLimitError() }
+        if let oversizedHref, hrefs.contains(oversizedHref) {
+            if limitKind == "413" { throw CalDAVError.serverError(statusCode: 413) }
+            throw DAVResponseLimitError()
+        }
         if let batchLimit, hrefs.count > batchLimit {
+            if limitKind == "413" { throw CalDAVError.serverError(statusCode: 413) }
             if limitKind == "507" { throw CalDAVError.serverError(statusCode: 507) }
             if limitKind == "retry507" { throw HTTPRetryError(statusCode: 507, retryAfter: nil) }
             throw DAVResponseLimitError()
@@ -514,6 +551,7 @@ private actor PullFixtureTransport: SyncCollectionPullTransport {
 
 private actor PullFixtureStore {
     var known: [String: String]
+    let held: [String: String]
     var events: [String] = []
     var manifests: [[CalDAVClient.RemoteResource]] = []
     var checkpoints: [SyncCollectionPuller.Checkpoint] = []
@@ -521,8 +559,9 @@ private actor PullFixtureStore {
     let failOn: String?
     let retainDeletedBaseline: Bool
 
-    init(known: [String: String] = [:], failOn: String? = nil, retainDeletedBaseline: Bool = false) {
+    init(known: [String: String] = [:], held: [String: String] = [:], failOn: String? = nil, retainDeletedBaseline: Bool = false) {
         self.known = known
+        self.held = held
         self.failOn = failOn
         self.retainDeletedBaseline = retainDeletedBaseline
     }
@@ -540,7 +579,7 @@ private actor PullFixtureStore {
         let values = hrefs.map { keys in Dictionary(uniqueKeysWithValues: keys.compactMap { href in
             known[href].map { (href, $0) }
         }) } ?? known
-        return .init(knownETags: values, accountedETags: values)
+        return .init(knownETags: values, accountedETags: values, heldETags: held)
     }
 
     func apply(_ bodies: [CalDAVClient.RemoteTask]) throws {

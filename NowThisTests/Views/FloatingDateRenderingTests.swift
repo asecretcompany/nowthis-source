@@ -109,6 +109,24 @@ struct FloatingDateRenderingTests {
         #expect(DueDateFormatter.format(due, isDateOnly: false, timeZone: zone) == due.formatted(expanded))
     }
 
+    @Test("Widget spoken dates retain timed detail, preserve all-day formatting, and handle missing dates")
+    func widgetSpokenDueDatePresentations() throws {
+        let zone = try calendar(offset: -8).timeZone
+        let timedDue = try instant("2026-11-10T17:00:00Z")
+        let allDayDue = try instant("2026-11-10T00:00:00Z")
+        let compact = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        var spokenTimedStyle = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute()
+        spokenTimedStyle.timeZone = zone
+
+        #expect(DueDateFormatter.format(timedDue, isDateOnly: false, timeZone: zone,
+                                        timedStyle: compact) == "Nov 10")
+        #expect(DueDateFormatter.accessibilityLabel(for: timedDue, isDateOnly: false,
+                                                    timeZone: zone) == timedDue.formatted(spokenTimedStyle))
+        #expect(DueDateFormatter.accessibilityLabel(for: allDayDue, isDateOnly: true,
+                                                    timeZone: zone, timedStyle: compact) == "Nov 10, All day")
+        #expect(DueDateFormatter.accessibilityLabel(for: nil, isDateOnly: false, timeZone: zone) == nil)
+    }
+
     private func allDayTask(due: String = "2026-11-10T00:00:00Z", in context: ModelContext) throws -> TaskItem {
         let task = TaskItem(title: "All-day task")
         task.dueDate = try instant(due)

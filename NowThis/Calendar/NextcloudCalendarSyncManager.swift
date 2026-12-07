@@ -54,7 +54,7 @@ final class NextcloudCalendarSyncManager {
         let context = ModelContext(container)
         context.autosaveEnabled = false
         guard let account = try context.fetch(FetchDescriptor<ServerAccount>(predicate: #Predicate { $0.id == accountID })).first,
-              account.mode != .vault else { throw CalendarReceiptStore.Held() }
+              account.mode.supportsNextcloudServices else { throw CalendarReceiptStore.Held() }
         let scope = AccountCredentialScope(account)
         guard let destination = try CalendarReceiptStore.destination(for: scope, in: context) else { return false }
         // Shared prepared collection state is not authority to create an event on launch.

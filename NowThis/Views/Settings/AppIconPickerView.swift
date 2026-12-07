@@ -98,6 +98,7 @@ struct AppIconPickerView: View {
                         }
                     }
             }
+            .blocksTaskLinks()
         }
     }
 }

@@ -2,15 +2,27 @@ import Foundation
 import SwiftData
 
 /// The mode of operation for a server account.
-enum AccountMode: String, Codable {
+enum AccountMode: String, Codable, Sendable {
     /// Vault Mode — fully local, no server sync. Privacy-first.
     case vault
 
-    /// Nextcloud Mode — syncs with a CalDAV server.
+    /// Nextcloud accounts also have Nextcloud-specific service capabilities.
     case nextcloud
+
+    /// Generic CalDAV accounts use a user-supplied discovery endpoint.
+    case caldav
+
+    var supportsNextcloudServices: Bool { self == .nextcloud }
+
+    var usesCalDAVSync: Bool {
+        switch self {
+        case .vault: false
+        case .nextcloud, .caldav: true
+        }
+    }
 }
 
-/// How a Nextcloud account was authenticated.
+/// How a server account was authenticated.
 enum AuthMethod: String, Codable {
     /// User manually entered an app password.
     case manual
@@ -36,9 +48,16 @@ final class ServerAccount {
     /// User-facing display name for this account.
     var displayName: String
 
-    /// The base URL of the Nextcloud server (e.g., "https://cloud.example.com").
+    /// The Nextcloud installation base URL or the full generic CalDAV endpoint.
     /// Empty string for Vault Mode accounts.
     var serverBaseURL: String
+
+    /// The discovered principal, or the calendar home when no principal was supplied.
+    /// Only generic CalDAV accounts have a pinned identity URL.
+    var calDAVIdentityURL: String?
+
+    /// Whether discovery is restricted to the supplied collection.
+    var calDAVIsDirectCollection: Bool?
 
     /// The username used for authentication.
     /// Empty string for Vault Mode accounts.

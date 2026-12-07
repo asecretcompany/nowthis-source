@@ -10,7 +10,6 @@ struct CalendarWeekView: View {
 
     let tasks: [TaskItem]
     @Binding var selectedDate: Date
-    @Binding var displayedMonth: Date
     let projection: CalendarTaskProjection
     @Environment(\.modelContext) private var modelContext
     @Environment(\.saveErrorState) private var errorState
@@ -108,7 +107,6 @@ struct CalendarWeekView: View {
         if let newDate = Calendar.current.date(byAdding: .weekOfYear, value: value, to: selectedDate) {
             MotionManager.withAccessibleAnimation(.easeInOut(duration: 0.2)) {
                 selectedDate = newDate
-                displayedMonth = newDate
             }
         }
     }
@@ -150,14 +148,14 @@ private struct WeekDayColumn: View {
                 LazyVStack(spacing: 3) {
                     // Overdue tasks (today only)
                     ForEach(overdueTasks) { row in
-                        WeekTaskBlock(data: row.data, isOverdue: true)
-                            .draggable(row.id)
+                        let block = WeekTaskBlock(data: row.data, isOverdue: true)
+                        if row.data.isCalDAVSeriesReadOnly { block } else { block.draggable(row.id) }
                     }
 
                     // Regular tasks
                     ForEach(tasks) { row in
-                        WeekTaskBlock(data: row.data, isOverdue: false)
-                            .draggable(row.id)
+                        let block = WeekTaskBlock(data: row.data, isOverdue: false)
+                        if row.data.isCalDAVSeriesReadOnly { block } else { block.draggable(row.id) }
                     }
                 }
             }

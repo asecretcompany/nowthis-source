@@ -17,6 +17,7 @@ struct TaskDetailView: View {
     @State private var textDraft: TaskTextDraft
     @State private var showingTagPicker = false
     @State private var showingAddSubtask = false
+    @State private var seriesEdit: SeriesEdit?
     @State private var selectedPhoto: TaskPhotoSelection?
     @StateObject private var photoEditor = TaskPhotoEditorState()
 
@@ -43,6 +44,9 @@ struct TaskDetailView: View {
 
     private var editor: some View {
         Form {
+            if task.isCalDAVSeriesReadOnly {
+                seriesSection
+            }
             ForEach(TaskDetailSection.decodeOrder(from: storedSectionOrder)) { section in
                 detailSection(section)
             }
@@ -56,8 +60,10 @@ struct TaskDetailView: View {
                 Button("Done") { saveAndDismiss() }
                     .fontWeight(.semibold)
             }
-            ToolbarItem(placement: .secondaryAction) {
-                AddToCalendarButton(task: task, errorState: errorState)
+            if !task.isCalDAVSeriesReadOnly {
+                ToolbarItem(placement: .secondaryAction) {
+                    AddToCalendarButton(task: task, errorState: errorState)
+                }
             }
             if textDraft.hasChanges {
                 ToolbarItem(placement: .cancellationAction) {
@@ -96,30 +102,66 @@ struct TaskDetailView: View {
         .sheet(isPresented: $showingAddSubtask) {
             AddSubtaskSheet(parentTask: task)
         }
+        .sheet(item: $seriesEdit) { edit in
+            CalDAVSeriesEditSheet(task: task, edit: edit)
+        }
         .blocksTaskLinks()
+    }
+
+    private var seriesSection: some View {
+        Section {
+            Label {
+                Text(LocalizedStringResource("task.series.label", defaultValue: "Read-only series",
+                     comment: "Label for an imported repeating task with saved occurrences."))
+            } icon: {
+                Image(systemName: "repeat")
+            }
+            if let list = task.taskList, !list.isReadOnly, task.remoteHref != nil, !task.isLocalOnly {
+                Button {
+                    seriesEdit = SeriesEdit(title: task.title, notes: task.notes, etag: task.etag)
+                } label: {
+                    Text(SeriesEdit.navigationTitle)
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private func detailSection(_ section: TaskDetailSection) -> some View {
         switch section {
         case .title:
-            TitleSection(title: $textDraft.title)
+            if task.isCalDAVSeriesReadOnly {
+                Section { Text(verbatim: task.title).font(.headline) }
+            } else {
+                TitleSection(title: $textDraft.title)
+            }
         case .status:
             StatusSection(task: task)
+                .disabled(task.isCalDAVSeriesReadOnly)
         case .dates:
             DatesSection(task: task)
+                .disabled(task.isCalDAVSeriesReadOnly)
         case .details:
             DetailsSection(task: task)
+                .disabled(task.isCalDAVSeriesReadOnly)
         case .tags:
             TagsSection(task: task, onAddTag: { showingTagPicker = true })
+                .disabled(task.isCalDAVSeriesReadOnly)
         case .notes:
-            NotesSection(notes: $textDraft.notes)
+            if task.isCalDAVSeriesReadOnly {
+                if !task.notes.isEmpty {
+                    Section("Notes") { Text(verbatim: task.notes).textSelection(.enabled) }
+                }
+            } else {
+                NotesSection(notes: $textDraft.notes)
+            }
         case .photos:
             TaskPhotosSection(task: task, onSelectPhoto: { photoID in
                 selectedPhoto = TaskPhotoSelection(id: photoID)
             }, editor: photoEditor)
         case .subtasks:
             SubtasksSection(task: task, onAddSubtask: { showingAddSubtask = true })
+                .disabled(task.isCalDAVSeriesReadOnly)
         case .linkedJournals:
             LinkedJournalsSection(task: task)
         }
@@ -310,6 +352,9 @@ struct TaskDetailView: View {
         catch TaskWriteEligibility.Refusal.readOnly where !textDraft.hasChanges {
             dismiss()
             return
+        } catch TaskWriteEligibility.Refusal.seriesReadOnly where !textDraft.hasChanges {
+            dismiss()
+            return
         } catch {
             ViewPersistence.reportTaskWriteRefusal(error, to: errorState)
             return
@@ -346,6 +391,90 @@ struct TaskDetailView: View {
                 syncScheduler.publishLocalTaskCommit()
             })
         }, dismiss: { dismiss() })
+    }
+}
+
+private struct SeriesEdit: Identifiable {
+    static let navigationTitle = LocalizedStringResource("task.series.edit", defaultValue: "Edit Series",
+        comment: "Action and sheet title for editing an imported task series.")
+
+    let id = UUID()
+    let title: String
+    let notes: String
+    let etag: String?
+}
+
+private struct CalDAVSeriesEditSheet: View {
+    let task: TaskItem
+    let edit: SeriesEdit
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var syncScheduler: SyncScheduler
+    @State private var draft: TaskTextDraft
+    @State private var errorState = ErrorState()
+    @State private var isSaving = false
+
+    init(task: TaskItem, edit: SeriesEdit) {
+        self.task = task
+        self.edit = edit
+        _draft = State(initialValue: TaskTextDraft(title: edit.title, notes: edit.notes))
+    }
+
+    var body: some View {
+        @Bindable var draft = draft
+        NavigationStack {
+            Form {
+                TitleSection(title: $draft.title)
+                NotesSection(notes: $draft.notes)
+                Text(LocalizedStringResource("task.series.edit.scope",
+                    defaultValue: "Changes to the title and notes apply to the series and sync to the server.",
+                    comment: "Explains what saving the imported series title and notes updates."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .disabled(isSaving)
+            .navigationTitle(Text(SeriesEdit.navigationTitle))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("Save") { save() }
+                            .disabled(!draft.hasChanges)
+                    }
+                }
+            }
+            .errorBanner(errorState)
+        }
+        .interactiveDismissDisabled(isSaving)
+    }
+
+    private func save() {
+        isSaving = true
+        let title = draft.title
+        let notes = draft.notes
+        Task { @MainActor in
+            defer { isSaving = false }
+            do {
+                let updated = try await CalDAVSeriesEditor.save(
+                    task: task, title: title, notes: notes, expectedETag: edit.etag, in: modelContext)
+                dismiss()
+                if updated {
+                    syncScheduler.publishLocalTaskCommit()
+                } else {
+                    Task { await syncScheduler.syncNow(modelContext: modelContext, userInitiated: true) }
+                }
+            } catch let error as any CustomLocalizedStringResourceConvertible {
+                errorState.show(String(localized: error.localizedStringResource))
+            } catch {
+                ViewPersistence.reportTaskWriteRefusal(error, to: errorState)
+            }
+        }
     }
 }
 
@@ -1091,6 +1220,7 @@ private struct SubtaskRow: View {
                     )
             }
             .buttonStyle(.plain)
+            .disabled(subtask.isCalDAVSeriesReadOnly)
             // Same two literals the row's checkbox uses, so the two checkboxes
             // read as one control. An all-literal ternary binds the
             // LocalizedStringKey overload; a mixed one would ship verbatim.

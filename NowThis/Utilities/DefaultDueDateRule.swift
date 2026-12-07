@@ -4,8 +4,8 @@ import Foundation
 ///
 /// Applied by ``NewTaskDefaults`` and configurable globally
 /// (``TaskDefaultsPreferences``) or per-list (`TaskList.defaultDueDateRule`).
-/// The rule selects a calendar day; ``NewTaskDefaults`` applies the configured
-/// default due time unless the user chooses an all-day date.
+/// The rule selects the calendar day. ``NewTaskDefaults`` applies the default
+/// due date type and the configured time for timed dates.
 enum DefaultDueDateRule: String, CaseIterable, Identifiable, Sendable {
     /// No due date — matches the app's historical behavior.
     case none

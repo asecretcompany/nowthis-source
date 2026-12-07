@@ -53,7 +53,7 @@ enum WatchSnapshotValueBuilder {
     ) -> WatchSnapshot {
         let liveTasks = tasks.filter(\.isLive)
         let liveLists = lists.filter(\.isLive)
-        let active = liveTasks.filter { !$0.isCompleted && !$0.isDeletedLocally }
+        let active = liveTasks.filter { !$0.isCompleted && !$0.isDeletedLocally && !$0.isCalDAVSeriesReadOnly }
         let activeByListID = Dictionary(grouping: active, by: \.listID)
         let windowEnd = calendar.date(byAdding: .day, value: 7, to: now) ?? now
 

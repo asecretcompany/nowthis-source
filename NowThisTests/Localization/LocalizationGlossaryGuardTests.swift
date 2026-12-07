@@ -27,7 +27,8 @@ struct LocalizationGlossaryGuardTests {
     static let doneAsDismissVerb: [String: Int] = [
         "NowThis/Views/Tasks/TaskDetailView.swift": 3,
         "NowThis/Views/Journal/JournalEditorView.swift": 1,
-        "NowThis/Views/Tasks/TaskListView.swift": 1,
+        // Close the hidden destination or the personal action library.
+        "NowThis/Views/Tasks/TaskListView.swift": 2,
         // Added deliberately: TrashedListsNotice's toolbar button dismisses a purely
         // informational sheet — nothing is completed or confirmed by it — which is exactly the
         // dismiss-verb sense this allowlist exists to permit.
@@ -41,8 +42,9 @@ struct LocalizationGlossaryGuardTests {
         // `-[UINavigationBar layoutSubviews]`. Each screen now carries its own, gated on
         // `isPresented` so the tab that hosts the same view shows none. Nothing is completed or
         // confirmed by any of them. See `NavigationContainerGuardTests`.
-        "NowThis/Views/Kanban/KanbanBoardView.swift": 1,
-        "NowThis/Views/Calendar/CalendarContainerView.swift": 1,
+        // Board can also present the action library with its own dismiss button.
+        "NowThis/Views/Kanban/KanbanBoardView.swift": 2,
+        "NowThis/Views/Calendar/CalendarContainerView.swift": 2,
         "NowThis/Views/Matrix/EisenhowerMatrixView.swift": 1,
         // TaskPhotosSection's viewer toolbar closes the viewer and completes no task or action.
         "NowThis/Views/Tasks/TaskPhotosSection.swift": 1,

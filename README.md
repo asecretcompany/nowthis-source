@@ -36,7 +36,7 @@ NowThis is a local-first iOS task manager with CalDAV sync, including Nextcloud.
 ## Installation
 
 ### For Users
-NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. Current release: **26.11** (build 24).
+NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. Current release: **26.12** (build 8).
 
 Optional **NowThis Supporter** (monthly, annual, or lifetime) adds Apple Watch task completion and voice quick-add, plus Supporter app icons. Browsing tasks and complications on the watch are always free. Earlier NowThis Pro purchases became Lifetime Supporter.
 

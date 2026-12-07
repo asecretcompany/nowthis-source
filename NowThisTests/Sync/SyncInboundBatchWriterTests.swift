@@ -124,6 +124,40 @@ struct SyncInboundBatchWriterTests {
         withExtendedLifetime(container) {}
     }
 
+    @Test("An in-flight existence check cannot delete a changed task", arguments: ["dirty", "moved", "newETag", "pending"])
+    func localChangeDuringConfirmation(change: String) async throws {
+        let container = try DAVSyncScenario.container()
+        _ = try DAVSyncScenario.account(in: container)
+        let main = container.mainContext
+        let account = try #require(try main.fetch(FetchDescriptor<ServerAccount>()).first)
+        let list = TaskList(serverURL: "/one/", name: "Tasks", colorHex: "#007AFF")
+        let other = TaskList(serverURL: "/two/", name: "Moved", colorHex: "#007AFF")
+        for row in [list, other] { main.insert(row); row.account = account }
+        let task = TaskItem(uid: "last", title: "Saved")
+        main.insert(task)
+        task.taskList = list
+        task.remoteHref = "last.ics"
+        task.etag = "old"
+        task.isDirty = false
+        task.isLocalOnly = false
+        try main.save()
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let writer = SyncInboundBatchWriter(container: container, listID: list.id, photoScope: scope)
+        let result = try await writer.reconcileManifest([], confirmMissing: { @MainActor hrefs in
+            #expect(hrefs == ["/one/last.ics"])
+            switch change {
+            case "moved": task.taskList = other
+            case "newETag": task.etag = "replacement"
+            default: task.title = "Edited"; task.isDirty = true
+            }
+            if change != "pending" { try main.save() }
+            return Set(hrefs)
+        })
+        #expect(result == nil)
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 1)
+        #expect(task.isDirty || task.etag == "replacement" || task.taskList?.id == other.id)
+    }
+
     @Test("A stale dirty-task queue cannot create a PUT for the former list")
     func uploadScopeMustMatchCurrentDestination() throws {
         let container = try DAVSyncScenario.container(); let main = container.mainContext

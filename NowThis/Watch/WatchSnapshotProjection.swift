@@ -11,6 +11,7 @@ struct WatchTaskInput: Sendable, Equatable, Identifiable {
     let priorityRaw: Int
     let isCompleted: Bool
     let isDeletedLocally: Bool
+    let isCalDAVSeriesReadOnly: Bool
     let listID: String?
     let parentUID: String?
     let effectiveSortOrder: Int
@@ -25,6 +26,7 @@ struct WatchTaskInput: Sendable, Equatable, Identifiable {
         priorityRaw = task.priority.rawValue
         isCompleted = task.status == .completed
         isDeletedLocally = task.isDeletedLocally
+        isCalDAVSeriesReadOnly = task.isCalDAVSeriesReadOnly
         listID = task.taskList?.id
         parentUID = task.parentUID
         effectiveSortOrder = task.effectiveSortOrder

@@ -8,6 +8,265 @@ import Testing
 struct SyncLargeImportIntegrationTests {
     private let credentials = CalDAVClient.Credentials(username: "fixture", password: "fixture")
 
+    @Test("A CalDAV account uses its validated endpoint for task sync", arguments: [false, true])
+    func genericAccountUsesDAVOnly(background: Bool) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let baseURL = "https://" + host + "/dav/"
+        let account = ServerAccount(displayName: "Personal", serverBaseURL: baseURL,
+            username: credentials.username, mode: .caldav)
+        account.calDAVIdentityURL = "https://" + host + "/principal/"
+        let accountID = account.id
+        container.mainContext.insert(account)
+        try container.mainContext.save()
+        var responses = discovery(ctag: "c1")
+        responses[0].body = responses[0].body.replacingOccurrences(of: "/remote.php/dav/", with: "/dav/")
+        let photo = TaskPhotoAttachment(id: UUID().uuidString, previewData: TaskPhotoJPEGFixture.data,
+            originalFileID: "123", folderFileID: "42", originalRequested: true)
+        let attachment = try #require(photo.contentLine)
+        let body = DAVSyncScenario.tasks(count: 2).replacingOccurrences(of: "SUMMARY:Moon bakery delivery 0", with:
+            "SUMMARY:Moon bakery delivery 0\n" + attachment)
+        responses += [.init(body: DAVSyncScenario.manifest(count: 2)), .init(body: body)]
+        let engine = makeEngine(host: host, responses: responses)
+
+        let outcome: SyncOutcome
+        if background {
+            outcome = await engine.performBackgroundSyncOutcome(accountID: accountID, serverBaseURL: baseURL,
+                credentials: credentials, modelContainer: container, syncWindowMonths: 0, reconcileNotifications: false)
+        } else {
+            outcome = await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: baseURL,
+                credentials: credentials, modelContainer: container, syncWindowMonths: 0, reconcileNotifications: false)
+        }
+
+        #expect(outcome.status == .completed)
+        let tasks = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        #expect(tasks.count == 2)
+        let imported = try #require(tasks.first { $0.uid == "fixture-0" })
+        #expect(imported.opaqueAttachments == [attachment])
+        #expect(imported.photos.isEmpty)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.prefix(3).map(\.path) == ["/dav", "/principal", "/"])
+        #expect(requests.dropFirst(3).allSatisfy { $0.method == "REPORT" && $0.path == "/one" })
+    }
+
+    @Test("A different CalDAV principal cannot upload pending changes")
+    func genericAccountRejectsChangedPrincipal() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let baseURL = "https://" + host + "/dav/"
+        let account = ServerAccount(displayName: "Personal", serverBaseURL: baseURL,
+            username: credentials.username, mode: .caldav)
+        account.calDAVIdentityURL = "https://" + host + "/original/"
+        let accountID = account.id
+        container.mainContext.insert(account)
+        let list = TaskList(serverURL: "https://" + host + "/one/", name: "Tasks", colorHex: "#007AFF")
+        list.account = account
+        container.mainContext.insert(list)
+        let pending = TaskItem(uid: "pending", title: "Keep this edit")
+        pending.taskList = list
+        pending.isDirty = true
+        container.mainContext.insert(pending)
+        try container.mainContext.save()
+        var responses = discovery(ctag: "c1")
+        responses[0].body = responses[0].body.replacingOccurrences(of: "/remote.php/dav/", with: "/dav/")
+        let engine = makeEngine(host: host, responses: responses)
+
+        let outcome = await engine.performFullSyncOutcome(accountID: accountID, serverBaseURL: baseURL,
+            credentials: credentials, modelContainer: container, syncWindowMonths: 0, reconcileNotifications: false)
+
+        #expect(outcome.status != .completed)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first?.isDirty == true)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(requests.count == 3)
+        #expect(requests.allSatisfy { $0.method == "PROPFIND" })
+    }
+
+    @Test("Singleton 413 Retry-After survives a fresh engine and manual retry")
+    func singletonRetryAfterPersists() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let start = Date()
+        let manifest = DAVSyncScenario.manifest(count: 101)
+        func attempt(_ seconds: TimeInterval, manual: Bool, responses: [ScriptedDAVProtocol.Response]) async -> [ScriptedDAVProtocol.RecordedRequest] {
+            let date = start.addingTimeInterval(seconds)
+            let config = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c1") + [.init(body: manifest)] + responses)
+            let engine = SyncEngine(calDAVClient: CalDAVClient(configuration: config, retryPolicy: .init(maxAttempts: 1, baseDelay: 0), now: { date }), now: { date })
+            await SyncResourceState.ReadBackoff.$isUserRequested.withValue(manual) {
+                _ = await run(engine, background: false, accountID: accountID, host: host, container: container)
+            }
+            return ScriptedDAVProtocol.requests(host: host)
+        }
+        let first = await attempt(0, manual: false, responses: [
+            .init(body: DAVSyncScenario.tasks(count: 100)),
+            .init(status: 413, body: "", headers: ["Retry-After": "120"])
+        ])
+        #expect(reports(first, containing: "calendar-multiget").count == 2)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).count == 100)
+        let list = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first)
+        let scope = try #require(TaskPhotoOwnership.Scope(list: list))
+        let held = try #require(try SyncResourceState.read(scope: scope, href: "/one/100.ics", in: ModelContext(container)))
+        #expect(held.readBackoff?.attempts == 1)
+        let early = await attempt(30, manual: true, responses: [])
+        #expect(reports(early, containing: "calendar-multiget").isEmpty)
+        let after = await attempt(120, manual: true, responses: [.init(body: DAVSyncScenario.tasks(count: 1, startIndex: 100))])
+        #expect(reports(after, containing: "calendar-multiget").count == 1)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).count == 101)
+    }
+
+    @Test("Malformed task does not block healthy siblings")
+    func malformedTaskAllowsHealthySiblings() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let malformed = DAVSyncScenario.tasks(count: 3).replacingOccurrences(
+            of: "UID:fixture-1", with: "SUMMARY:no-uid")
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [
+            .init(body: DAVSyncScenario.manifest(count: 3)), .init(body: malformed)
+        ])
+        let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(outcome.status == .partial)
+        let tasks = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        #expect(Set(tasks.map(\.uid)) == Set(["fixture-0", "fixture-2"]))
+        let reopenedEngine = makeEngine(host: host, responses: discovery(ctag: "c1"))
+        let repeated = await run(reopenedEngine, background: false, accountID: accountID, host: host, container: container)
+        #expect(repeated.status == .partial)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").isEmpty)
+
+        let updatedManifest = DAVSyncScenario.manifest(count: 3).replacingOccurrences(of: "<d:getetag>e1</d:getetag>", with: "<d:getetag>fixed</d:getetag>")
+        let fixed = DAVSyncScenario.tasks(count: 1, startIndex: 1).replacingOccurrences(of: "<d:getetag>e1</d:getetag>", with: "<d:getetag>fixed</d:getetag>")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2") + [.init(body: updatedManifest), .init(body: fixed)])
+        let recovered = await run(reopenedEngine, background: false, accountID: accountID, host: host, container: container)
+        #expect(recovered.status == .completed)
+        #expect(Set(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).map(\.uid)) == Set(["fixture-0", "fixture-1", "fixture-2"]))
+    }
+
+    @Test("Weak malformed revisions remain non-authoritative and do not redownload on refresh")
+    func weakMalformedRevisionIsBounded() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let inventory = DAVSyncScenario.manifest(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>")
+        let malformed = DAVSyncScenario.tasks(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>").replacingOccurrences(of: "UID:fixture-0", with: "SUMMARY:no-uid")
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [.init(body: inventory), .init(body: malformed)])
+        let first = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(first.status == .partial)
+        let list = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first)
+        #expect(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container) == nil)
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c1") + [.init(body: inventory)])
+        let repeated = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(repeated.status == .partial)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").isEmpty)
+        #expect(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container) == nil)
+    }
+
+    @Test("Weak malformed body reads stop after three failures until a manual retry")
+    func weakMalformedReadBudgetAllowsManualRetry() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let inventory = DAVSyncScenario.manifest(count: 1).replacingOccurrences(
+            of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>")
+        let malformed = DAVSyncScenario.tasks(count: 1).replacingOccurrences(
+            of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>")
+            .replacingOccurrences(of: "UID:fixture-0", with: "SUMMARY:no-uid")
+        let engine = makeEngine(host: host, responses: [])
+
+        for attempt in 1...3 {
+            _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c\(attempt)") + [
+                .init(body: inventory), .init(body: malformed)
+            ])
+            let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+            #expect(outcome.status == .partial)
+            #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").count == 1)
+            let list = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first)
+            let holdKey = SyncImportCheckpoint.holdIdentity(accountID: accountID, listID: list.id,
+                baseURL: "https://" + host, username: credentials.username)
+            #expect(try SyncImportCheckpoint.heldResources(id: holdKey, in: ModelContext(container))[
+                "/one/0.ics"]?.failedReads == attempt)
+
+            let holdPrefix = holdKey + ":resource:"
+            let context = ModelContext(container)
+            let rows = try context.fetch(FetchDescriptor<SyncMetadata>(predicate: #Predicate {
+                $0.id.starts(with: holdPrefix) && $0.collectionPath == "/one/0.ics"
+            }))
+            #expect(rows.count == 1)
+            // Simulate a persisted pre-budget hold. Its shape-only record
+            // must resume from one failed body read.
+            if attempt == 1 { rows.first?.syncToken = SyncResourceState.Shape.malformed.rawValue }
+            rows.first?.lastFullSync = Date().addingTimeInterval(-601)
+            try context.save()
+        }
+
+        let afterBudget = DAVSyncScenario.manifest(count: 1)
+            .replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c4") + [.init(body: afterBudget)])
+        let stopped = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(stopped.status == .partial)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").isEmpty)
+
+        let valid = DAVSyncScenario.tasks(count: 1).replacingOccurrences(
+            of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;e0&quot;</d:getetag>")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c5") + [
+            .init(body: afterBudget), .init(body: valid)
+        ])
+        let manuallyRetried = await SyncResourceState.ReadBackoff.$isUserRequested.withValue(true) {
+            await run(engine, background: false, accountID: accountID, host: host, container: container)
+        }
+        #expect(manuallyRetried.status == .completed)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").count == 1)
+    }
+
+    @Test("A weak malformed revision does not block an unrelated dirty task")
+    func weakMalformedDoesNotBlockSiblingPush() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [.init(body: DAVSyncScenario.manifest(count: 2)), .init(body: DAVSyncScenario.tasks(count: 2))])
+        let baseline = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        try #require(baseline.status == .completed)
+        let task = try #require(try container.mainContext.fetch(FetchDescriptor<TaskItem>()).first { $0.uid == "fixture-1" })
+        task.title = "Sibling edit"
+        task.isDirty = true
+        try container.mainContext.save()
+        let listID = try #require(task.taskList?.id)
+        UserDefaults.standard.removeObject(forKey: "categoriesCaughtUp." + listID)
+        defer { UserDefaults.standard.removeObject(forKey: "categoriesCaughtUp." + listID) }
+        let inventory = DAVSyncScenario.manifest(count: 2).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;bad&quot;</d:getetag>")
+        let malformed = DAVSyncScenario.tasks(count: 2).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>W/&quot;bad&quot;</d:getetag>").replacingOccurrences(of: "UID:fixture-0", with: "SUMMARY:no-uid")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2") + [.init(body: inventory), .init(body: malformed), .init(status: 204, body: "", headers: ["ETag": "sibling-new"])])
+        let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(outcome.status == .partial)
+        #expect(ScriptedDAVProtocol.requests(host: host).contains { $0.method == "PUT" && $0.path == "/one/1.ics" })
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first { $0.uid == "fixture-1" })
+        #expect(!saved.isDirty && saved.title == "Sibling edit")
+        #expect(!SyncEngine.categoriesCatchUpPending(listID: listID))
+    }
+
+    @Test("An explicit failed multiget member leaves verified siblings available")
+    func failedMultigetMemberAllowsHealthySiblings() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let valid0 = DAVSyncScenario.prop("/one/0.ics", "<d:getetag>e0</d:getetag><c:calendar-data>BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:fixture-0\nSUMMARY:First\nEND:VTODO\nEND:VCALENDAR</c:calendar-data>")
+        let missing = "<d:response><d:href>/one/1.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let valid2 = DAVSyncScenario.prop("/one/2.ics", "<d:getetag>e2</d:getetag><c:calendar-data>BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:fixture-2\nSUMMARY:Last\nEND:VTODO\nEND:VCALENDAR</c:calendar-data>")
+        let response = DAVSyncScenario.multistatus(valid0 + missing + valid2)
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [.init(body: DAVSyncScenario.manifest(count: 3)), .init(body: response), .init(body: DAVSyncScenario.manifest(count: 3))])
+        let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(outcome.status == .partial)
+        #expect(Set(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).map(\.uid)) == Set(["fixture-0", "fixture-2"]))
+        let list = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first)
+        #expect(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container) == nil)
+        let reopened = makeEngine(host: host, responses: discovery(ctag: "c1") + [.init(body: DAVSyncScenario.manifest(count: 3))])
+        let retry = await run(reopened, background: false, accountID: accountID, host: host, container: container)
+        #expect(retry.status == .partial)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").isEmpty)
+        let report = try #require(retry.failures.first).supportReport()
+        #expect(report.contains("http=207") && report.contains("item-http=404"))
+        #expect(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container) == nil)
+    }
+
     @Test("List discovery can succeed while the server blocks the task download")
     func methodNotAllowedAfterConnectionTest() async throws {
         let container = try DAVSyncScenario.container()
@@ -35,6 +294,177 @@ struct SyncLargeImportIntegrationTests {
         #expect(failure.message == SyncFailure.discoveryMessage(.methodNotAllowed))
         let saved = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
         #expect(saved.map(\.uid) == ["fixture-0"])
+    }
+
+    @Test("Multi-Status failures preserve the task phase and distinguish HTTP and item status",
+          arguments: ["inventory", "download", "item-not-found"])
+    func taskReportFailureDiagnostics(kind: String) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let member = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let response = kind == "item-not-found" ? DAVSyncScenario.multistatus(member) : "<invalid/>"
+        let inventory = ScriptedDAVProtocol.Response(body: DAVSyncScenario.manifest(count: 1))
+        var responses = discovery(ctag: "c1")
+        if kind != "inventory" { responses.append(inventory) }
+        responses.append(.init(body: response))
+        if kind == "item-not-found" { responses.append(inventory) } // Collection access probe.
+        let engine = makeEngine(host: host, responses: responses)
+        let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(outcome.status == .partial)
+        let report = try #require(outcome.failures.first).supportReport()
+        #expect(report.contains(kind == "inventory" ? "stage=task-inventory" : "stage=task-download"))
+        #expect(report.contains("method=REPORT"))
+        #expect(report.contains("http=207"))
+        if kind == "item-not-found" {
+            #expect(report.contains("item-http=404"))
+        } else {
+            #expect(report.contains("reason=invalid-dav-response"))
+        }
+        #expect(!report.contains("/one/0.ics") && !report.contains(host))
+    }
+
+    @Test("Task save errors report the local save phase without database details")
+    func taskSaveDiagnosticOmitsUnderlyingError() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let responses = discovery(ctag: "c1") + [
+            .init(body: DAVSyncScenario.manifest(count: 1)), .init(body: DAVSyncScenario.tasks(count: 1))
+        ]
+        let client = CalDAVClient(configuration: ScriptedDAVProtocol.install(host: host, responses: responses),
+            retryPolicy: .init(maxAttempts: 1, baseDelay: 0))
+        let engine = SyncEngine(calDAVClient: client, inboundSave: { _ in
+            throw NSError(domain: "private-database-path", code: 6)
+        })
+        let outcome = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        let report = try #require(outcome.failures.first).supportReport()
+        #expect(report.contains("stage=task-save") && report.contains("reason=save-failed"))
+        #expect(!report.contains("private-database-path"))
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 0)
+    }
+
+    @Test("Removing the last completed task requires an authenticated resource 404", arguments: [false, true])
+    func lastCompletedTaskDeletion(background: Bool) async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let completed = DAVSyncScenario.tasks(count: 1)
+            .replacingOccurrences(of: "END:VTODO", with: "STATUS:COMPLETED\nEND:VTODO")
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [
+            .init(body: DAVSyncScenario.manifest(count: 1)), .init(body: completed)
+        ])
+        let imported = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        try #require(imported.status == .completed && imported.importedCount == 1)
+        let task = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        try #require(task.status == .completed)
+        let listID = try #require(task.taskList?.id)
+        let missing = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let absent = discovery(ctag: "c2") + [ScriptedDAVProtocol.Response(body: DAVSyncScenario.manifest(count: 0))]
+
+        // A property-level 404 says nothing about the resource itself.
+        let failedProperty = DAVSyncScenario.prop("/one/0.ics", "<d:getetag/>")
+            .replacingOccurrences(of: "200 OK", with: "404 Not Found")
+        _ = ScriptedDAVProtocol.install(host: host, responses: absent + [.init(body: DAVSyncScenario.multistatus(failedProperty))])
+        let inconclusive = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        #expect(inconclusive.status == .partial && inconclusive.deletedCount == 0)
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 1)
+        #expect(try checkpoint(accountID: accountID, listID: listID, host: host, container: container)?.ctag == "c1")
+
+        _ = ScriptedDAVProtocol.install(host: host, responses: absent + [.init(body: DAVSyncScenario.multistatus(missing))])
+        let removed = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        #expect(removed.status == .completed && removed.deletedCount == 1)
+        #expect(removed.changedListIDs == [listID])
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 0)
+        let report = try #require(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").first)
+        #expect(try requestedHrefs(report) == ["/one/0.ics"])
+        #expect(report.basicAuthUsername == credentials.username)
+    }
+
+    @Test("A delta tombstone removes the last completed task saved with a legacy href")
+    func explicitDeletionMatchesSavedHref() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let completed = DAVSyncScenario.tasks(count: 1)
+            .replacingOccurrences(of: "END:VTODO", with: "STATUS:COMPLETED\nEND:VTODO")
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1", token: "prior") + [
+            .init(body: DAVSyncScenario.manifest(count: 1)), .init(body: completed)
+        ])
+        let first = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        try #require(first.status == .completed && first.importedCount == 1)
+        let task = try #require(try container.mainContext.fetch(FetchDescriptor<TaskItem>()).first)
+        try #require(task.status == .completed)
+        task.remoteHref = "0.ics"
+        try container.mainContext.save()
+        let missing = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2", token: "next")
+            + [.init(body: delta(missing, token: "next"))])
+        let removed = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(removed.status == .completed && removed.deletedCount == 1)
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<TaskItem>()) == 0)
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        #expect(reports(requests, containing: "sync-collection").count == 1)
+        #expect(reports(requests, containing: "calendar-multiget").isEmpty)
+    }
+
+    @Test("Mixed calendar delta deletes the last task without changing an event or sibling list")
+    func mixedCalendarDeltaPreservesEventAndSiblingList() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        func calendars(ctag: String, token: String) -> [ScriptedDAVProtocol.Response] {
+            var responses = DAVSyncScenario.discovery(paths: ["/one/", "/two/"])
+            responses[2].body = responses[2].body.replacingOccurrences(
+                of: "<c:comp name=\"VTODO\"/>", with: "<c:comp name=\"VEVENT\"/><c:comp name=\"VTODO\"/>")
+            responses[2].body = responses[2].body.replacingOccurrences(of: "<cs:getctag>c1</cs:getctag>",
+                with: "<cs:getctag>\(ctag)</cs:getctag><d:sync-token>\(token)</d:sync-token>"
+                    + "<d:supported-report-set><d:supported-report><d:report><d:sync-collection/>"
+                    + "</d:report></d:supported-report></d:supported-report-set>")
+            return responses
+        }
+        let sibling = DAVSyncScenario.tasks(count: 1, path: "/two/")
+            .replacingOccurrences(of: "fixture-0", with: "sibling")
+        let engine = makeEngine(host: host, responses: calendars(ctag: "c1", token: "start") + [
+            .init(body: DAVSyncScenario.manifest(count: 1)), .init(body: DAVSyncScenario.tasks(count: 1)),
+            .init(body: DAVSyncScenario.manifest(count: 1, path: "/two/")), .init(body: sibling)
+        ])
+        let initial = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        try #require(initial.status == .completed && initial.importedCount == 2)
+        let initialTasks = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
+        let original = try #require(initialTasks.first { $0.uid == "fixture-0" })
+        let other = try #require(initialTasks.first { $0.uid == "sibling" })
+        let listID = try #require(original.taskList?.id)
+        let siblingID = other.id
+        let siblingListID = try #require(other.taskList?.id)
+        try #require(listID != siblingListID)
+        try #require(try checkpoint(accountID: accountID, listID: listID, host: host, container: container)?.token == "start")
+
+        // Radicale's collection-wide delta includes the changed VEVENT and a
+        // response-level 404 for the deleted VTODO, even though task queries omit events.
+        let missing = "<d:response><d:href>/one/0.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        let eventHref = "/one/event.ics"
+        let event = DAVSyncScenario.prop(eventHref, "<d:getetag>event2</d:getetag><c:calendar-data>"
+            + "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:event\nDTSTAMP:20261128T120000Z\n"
+            + "DTSTART:20261128T130000Z\nSUMMARY:Edited event\nEND:VEVENT\nEND:VCALENDAR</c:calendar-data>")
+        let changed = DAVSyncScenario.prop(eventHref, "<d:getetag>event2</d:getetag>")
+        _ = ScriptedDAVProtocol.install(host: host, responses: calendars(ctag: "c2", token: "next") + [
+            .init(body: delta(missing + changed, token: "next")), .init(body: DAVSyncScenario.multistatus(event)),
+            .init(body: delta("", token: "next"))
+        ])
+        let result = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(result.status == .completed && result.deletedCount == 1)
+        let fresh = ModelContext(container)
+        let remaining = try fresh.fetch(FetchDescriptor<TaskItem>())
+        #expect(remaining.count == 1 && remaining.first?.id == siblingID)
+        #expect(remaining.first?.uid == "sibling" && remaining.first?.taskList?.id == siblingListID)
+        #expect(Set(try fresh.fetch(FetchDescriptor<TaskList>()).map(\.id)) == [listID, siblingListID])
+        #expect(try checkpoint(accountID: accountID, listID: listID, host: host, container: container)?.token == "next")
+        let requests = ScriptedDAVProtocol.requests(host: host)
+        let eventReads = reports(requests, containing: "calendar-multiget")
+        #expect(eventReads.count == 1)
+        #expect(try eventReads.flatMap(requestedHrefs) == [eventHref])
+        #expect(!requests.contains { $0.method == "PUT" || $0.method == "DELETE" })
     }
 
     // A foreground run proves the 10k case without the background runner's 25-second budget.
@@ -551,91 +981,57 @@ struct SyncLargeImportIntegrationTests {
         withExtendedLifetime(reopened) {}
     }
 
-    @Test("Missing UID cannot complete a baseline or advance a previously committed delta token",
-          arguments: [false, true], [false, true])
-    func missingUIDDoesNotAdvanceCheckpoint(background: Bool, completedBaseline: Bool) async throws {
+    @Test("A malformed changed task preserves its previous copy and retries a new revision", arguments: [false, true])
+    func malformedChangedTaskPreservesPreviousCopy(background: Bool) async throws {
         let container = try DAVSyncScenario.container()
         let host = fixtureHost()
         let accountID = try DAVSyncScenario.account(in: container, host: host)
-        let initial = completedBaseline
-            ? discovery(ctag: "c1", token: "token-1")
-                + [.init(body: DAVSyncScenario.manifest(count: 1)), .init(body: DAVSyncScenario.tasks(count: 1))]
-            : []
-        let engine = makeEngine(host: host, responses: initial)
-        if completedBaseline {
-            let baseline = await run(engine, background: background, accountID: accountID, host: host, container: container)
-            #expect(baseline.status == .completed)
-            #expect(baseline.importedCount == 1)
-            #expect(await engine.consumePendingInboundRefresh())
-        }
-        let originalSyncDate = try ModelContext(container).fetch(FetchDescriptor<ServerAccount>()).first?.lastSyncDate
-        let originalList = try ModelContext(container).fetch(FetchDescriptor<TaskList>()).first
-        let originalCheckpoint = try originalList.flatMap {
-            try checkpoint(accountID: accountID, listID: $0.id, host: host, container: container)
-        }
-        let etag = completedBaseline ? "changed-etag" : "e0"
-        let resource = DAVSyncScenario.prop("/one/0.ics", "<d:getetag>\(etag)</d:getetag>")
-        let inventory = completedBaseline ? delta(resource, token: "token-2") : DAVSyncScenario.multistatus(resource)
-        let malformed = DAVSyncScenario.multistatus(DAVSyncScenario.prop("/one/0.ics", """
-            <d:getetag>\(etag)</d:getetag><c:calendar-data>BEGIN:VCALENDAR
-            BEGIN:VTODO
-            SUMMARY:Missing UID must not be acknowledged
-            END:VTODO
-            END:VCALENDAR</c:calendar-data>
-            """))
-        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2", token: "token-2")
-            + [.init(body: inventory), .init(body: malformed)])
-        let progress = await recordProgress(engine)
-        defer { progress.cancel() }
-        let failed = await run(engine, background: background, accountID: accountID, host: host, container: container)
-        #expect(failed.status == .partial)
-        #expect(!failed.failures.isEmpty)
-        #expect(failed.importedCount == 0 && failed.updatedCount == 0 && failed.deletedCount == 0)
-        let read = ModelContext(container)
-        let list = try #require(try read.fetch(FetchDescriptor<TaskList>()).first)
-        #expect(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container) == originalCheckpoint)
-        let key = checkpointID(accountID: accountID, listID: list.id, host: host)
-        #expect(try SyncImportCheckpoint.accountedETags(id: key, container: container)
-            == (completedBaseline ? ["/one/0.ics": "e0"] : [:]))
-        #expect(try read.fetch(FetchDescriptor<ServerAccount>()).first?.lastSyncDate == originalSyncDate)
-        let retained = try read.fetch(FetchDescriptor<TaskItem>())
-        #expect(retained.count == (completedBaseline ? 1 : 0))
-        if completedBaseline {
-            #expect(retained.first?.title == "Moon bakery delivery 0")
-            #expect(retained.first?.etag == "e0")
-            #expect(!(await engine.pendingInboundRefresh))
-        } else {
-            #expect(list.lastFullPullDate == nil && list.syncCTag == nil)
-        }
-        let failedRequests = ScriptedDAVProtocol.requests(host: host)
-        try expectDiscovery(failedRequests)
-        #expect(failedRequests.count == 5)
-        #expect(try reports(failedRequests, containing: "calendar-multiget").flatMap(requestedHrefs) == ["/one/0.ics"])
-        try expectInventoryKind(failedRequests, delta: completedBaseline, token: "token-1")
-        #expect((await progress.value).contains { $0 == nil })
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1")
+            + [.init(body: DAVSyncScenario.manifest(count: 1)), .init(body: DAVSyncScenario.tasks(count: 1))])
+        let baseline = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        try #require(baseline.status == .completed)
+        let inventory = DAVSyncScenario.manifest(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>bad</d:getetag>")
+        let malformed = DAVSyncScenario.tasks(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>bad</d:getetag>").replacingOccurrences(of: "UID:fixture-0", with: "SUMMARY:no-uid")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2") + [.init(body: inventory), .init(body: malformed)])
+        let partial = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        #expect(partial.status == .partial)
+        let retained = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(retained.title == "Moon bakery delivery 0")
+        #expect(retained.etag == "e0")
+        let report = try #require(partial.failures.first).supportReport()
+        #expect(report.contains("stage=task-decoding"))
+        #expect(!report.contains("/one/0.ics") && !report.contains(host))
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2"))
+        let replay = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        #expect(replay.status == .partial)
+        #expect(reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").isEmpty)
+        let restoredManifest = DAVSyncScenario.manifest(count: 1)
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c3") + [.init(body: restoredManifest), .init(body: DAVSyncScenario.tasks(count: 1))])
+        let restored = await run(engine, background: background, accountID: accountID, host: host, container: container)
+        #expect(restored.status == .completed)
+        #expect(try reports(ScriptedDAVProtocol.requests(host: host), containing: "calendar-multiget").flatMap(requestedHrefs) == ["/one/0.ics"])
+    }
 
-        // The corrected body must be fetched again: neither a receipt nor the new token was accepted.
-        let corrected = DAVSyncScenario.tasks(count: 1)
-            .replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>\(etag)</d:getetag>")
-            .replacingOccurrences(of: "Moon bakery delivery 0", with: "Corrected task")
-        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2", token: "token-2")
-            + [.init(body: inventory), .init(body: corrected)])
-        let recovered = await run(engine, background: background, accountID: accountID, host: host, container: container)
-        #expect(recovered.status == .completed)
-        #expect(recovered.importedCount == (completedBaseline ? 0 : 1))
-        #expect(recovered.updatedCount == (completedBaseline ? 1 : 0))
-        #expect(recovered.deletedCount == 0)
-        let retryRequests = ScriptedDAVProtocol.requests(host: host)
-        #expect(retryRequests.count == 5)
-        try expectInventoryKind(retryRequests, delta: completedBaseline, token: "token-1")
-        #expect(try reports(retryRequests, containing: "calendar-multiget").flatMap(requestedHrefs) == ["/one/0.ics"])
-        let committed = try #require(try checkpoint(accountID: accountID, listID: list.id, host: host, container: container))
-        #expect(committed.hasCompletedBaseline && committed.token == "token-2" && committed.ctag == "c2")
-        let finalTasks = try ModelContext(container).fetch(FetchDescriptor<TaskItem>())
-        #expect(finalTasks.count == 1)
-        #expect(finalTasks.first?.title == "Corrected task")
-        #expect(finalTasks.first?.etag == etag)
-        withExtendedLifetime(container) {}
+    @Test("Malformed server revision keeps a dirty edit and prevents its upload")
+    func malformedRevisionHoldsDirtyTask() async throws {
+        let container = try DAVSyncScenario.container()
+        let host = fixtureHost()
+        let accountID = try DAVSyncScenario.account(in: container, host: host)
+        let engine = makeEngine(host: host, responses: discovery(ctag: "c1") + [.init(body: DAVSyncScenario.manifest(count: 1)), .init(body: DAVSyncScenario.tasks(count: 1))])
+        let baseline = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        try #require(baseline.status == .completed)
+        let task = try #require(try container.mainContext.fetch(FetchDescriptor<TaskItem>()).first)
+        task.title = "Local unsynced edit"
+        task.isDirty = true
+        try container.mainContext.save()
+        let inventory = DAVSyncScenario.manifest(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>bad</d:getetag>")
+        let malformed = DAVSyncScenario.tasks(count: 1).replacingOccurrences(of: "<d:getetag>e0</d:getetag>", with: "<d:getetag>bad</d:getetag>").replacingOccurrences(of: "UID:fixture-0", with: "SUMMARY:no-uid")
+        _ = ScriptedDAVProtocol.install(host: host, responses: discovery(ctag: "c2") + [.init(body: inventory), .init(body: malformed)])
+        let partial = await run(engine, background: false, accountID: accountID, host: host, container: container)
+        #expect(partial.status == .partial)
+        let retained = try #require(try ModelContext(container).fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(retained.title == "Local unsynced edit" && retained.isDirty)
+        #expect(!ScriptedDAVProtocol.requests(host: host).contains { $0.method == "PUT" || $0.method == "DELETE" })
     }
 
     @Test("An engine body await preserves a pending UI edit and insert without saving or duplicating them",

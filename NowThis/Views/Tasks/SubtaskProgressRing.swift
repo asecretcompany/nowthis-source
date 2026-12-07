@@ -54,10 +54,14 @@ struct SubtaskProgressRing: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(
+        .accessibilityLabel(Self.spokenProgress(completed: completed, total: total))
+    }
+
+    nonisolated static func spokenProgress(completed: Int, total: Int) -> String {
+        String(
             localized: "subtasks.a11y.progress",
-            defaultValue: "\(stats.completed) of \(stats.total) subtasks completed",
-            comment: "VoiceOver label for the subtask progress ring. First placeholder is how many subtasks are done, second is the total. The second one drives the plural."))
+            defaultValue: "\(completed) of \(total) subtasks completed",
+            comment: "VoiceOver label for the subtask progress ring. First placeholder is how many subtasks are done, second is the total. The second one drives the plural.")
     }
 
     // MARK: - Progress Calculation

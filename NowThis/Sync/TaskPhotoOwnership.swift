@@ -10,8 +10,8 @@ struct TaskPhotoOwnership: Codable, Sendable, Equatable {
     var current: Binding?
     var retained: [Binding] = []
 
-    /// Captured before an authenticated read; passed back with its response.
-    /// T3/T4 may reuse this value without changing account replacement policy.
+    /// Captured before an authenticated task collection read and checked again on response.
+    /// File ownership remains specific to Nextcloud and is represented by Binding.
     struct Scope: Codable, Sendable, Equatable {
         let accountID: String
         let listID: String
@@ -25,12 +25,14 @@ struct TaskPhotoOwnership: Codable, Sendable, Equatable {
         }
 
         init?(list: TaskList?) {
-            guard let list, let account = list.account, account.mode == .nextcloud else { return nil }
+            guard let list, let account = list.account, account.mode.usesCalDAVSync else { return nil }
             self.init(accountID: account.id, listID: list.id, collectionPath: list.serverURL,
                 serverBaseURL: account.serverBaseURL, username: account.username)
         }
 
-        func matches(_ list: TaskList?) -> Bool { Self(list: list) == self }
+        func matches(_ list: TaskList?) -> Bool {
+            Self(list: list)?.matchesExactScope(self) == true
+        }
 
         func matchesExactScope(_ other: Self) -> Bool {
             accountID == other.accountID && listID == other.listID

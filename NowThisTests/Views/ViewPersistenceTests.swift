@@ -195,7 +195,7 @@ struct ViewPersistenceTests {
         let expected = try #require(iso.date(from: instant))
         let parsed = try TaskTextValidation.quickAdd(phrase, now: now, calendar: calendar)
         let task = try draft.task(title: parsed.cleanTitle)
-        QuickAddView.applyDueDate(parsed, pickerDate: now, to: task)
+        QuickAddView.applyDueDate(parsed, pickerDate: now, pickerIsAllDay: true, to: task)
         context.insert(task)
         #expect(draft.saveOwnedChanges(errorState: ErrorState()))
 
@@ -203,6 +203,27 @@ struct ViewPersistenceTests {
         #expect(saved.title == "Buy milk")
         #expect(saved.dueDate == expected)
         #expect(saved.isDueDateOnly == isDateOnly)
+    }
+
+    @Test("Quick Add stores an all-day picker date and clearing it also clears the date-only flag")
+    func quickAddSavesAnAllDayPickerDate() throws {
+        let container = try DAVSyncScenario.container()
+        let draft = TaskCreationDraft()
+        let context = draft.context(in: container)
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        let task = try draft.task(title: "All-day Quick Add")
+        QuickAddView.applyDueDate(.init(), pickerDate: day, pickerIsAllDay: true, to: task)
+        context.insert(task)
+        #expect(draft.saveOwnedChanges(errorState: ErrorState()))
+
+        let reader = ModelContext(container)
+        let saved = try #require(try reader.fetch(FetchDescriptor<TaskItem>()).first)
+        #expect(saved.dueDate == DueDateHelper.dateOnlyValue(for: day))
+        #expect(saved.isDueDateOnly)
+
+        QuickAddView.applyDueDate(.init(), pickerDate: nil, pickerIsAllDay: true, to: saved)
+        #expect(saved.dueDate == nil)
+        #expect(!saved.isDueDateOnly)
     }
 
     @Test("Quick Add retries with the current picker date and clears the parsed date-only flag")

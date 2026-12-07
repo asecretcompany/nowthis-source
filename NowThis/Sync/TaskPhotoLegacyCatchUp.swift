@@ -25,7 +25,7 @@ enum TaskPhotoLegacyCatchUp {
               task.taskList?.account?.id == accountID else { return nil }
         guard let request = try request(for: task, in: context), let scope = request.photoScope else { return nil }
         let record = try SyncResourceState.read(scope: scope, href: request.href, in: context)
-        if record?.shape == .unsupported { return nil }
+        if let record, record.shape != .singleTask { return nil }
         let state = try VTODOOpaqueState.load(taskID: task.id, in: context)
         let shapeKnown: Bool
         if request.sourceListID != nil || request.sourceBaseline != nil {
@@ -36,7 +36,7 @@ enum TaskPhotoLegacyCatchUp {
             shapeKnown = (try? SyncResourceState.proof(list: task.taskList, href: request.href,
                 etag: task.etag, taskID: task.id, uid: task.uid, in: context)) != nil
         }
-        guard task.attachmentStateKnown != true || state == nil || !shapeKnown else { return nil }
+        guard task.attachmentStateKnown != true || state == nil || state?.dateBaseline == nil || !shapeKnown else { return nil }
         return request
     }
 
@@ -93,7 +93,10 @@ enum TaskPhotoLegacyCatchUp {
         guard try SyncResourceState.canonical(resource.href, scope: responseScope)
             == SyncResourceState.canonical(expectedRequest.href, scope: responseScope) else { throw CalDAVError.invalidResponse }
         try SyncResourceState.observe(resource, scope: responseScope, in: context)
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
+        if resource.shape == .malformed {
+            throw SyncFailure.TaskImportIssue(stage: .decoding, reason: .heldMalformedResource)
+        }
         guard resource.shape == .singleTask, let todo = resource.todo, todo.uid == stored.uid else {
             throw SyncResourceState.Hold.unsupported
         }
@@ -114,6 +117,22 @@ enum TaskPhotoLegacyCatchUp {
                 try proof.store(in: context, key: SyncResourceState.captureKey(taskID: stored.id, kind: expectedRequest.captureKind))
             }
         }
+        if !stored.isDeletedLocally, (try VTODOOpaqueState.load(taskID: stored.id, in: context))?.dateBaseline == nil {
+            // A current GET is evidence of the old semantic baseline only when
+            // its ETag is exactly the one against which local edits were made.
+            let expectedETag = expectedRequest.sourceListID != nil ? expectedRequest.sourceBaseline?.etag : stored.etag
+            guard let expectedETag, !expectedETag.isEmpty, expectedETag == resource.etag else {
+                throw SyncResourceState.Hold.needsRevalidation
+            }
+            if var state = try VTODOOpaqueState.load(taskID: stored.id, in: context) {
+                let recovered = try VTODOOpaqueState(todo)
+                state.dateBaseline = recovered.dateBaseline
+                state.parameterizedTextLines = recovered.parameterizedTextLines
+                try state.store(taskID: stored.id, in: context)
+            }
+            // With no sidecar, `apply` must create it: that path also marks a
+            // previously landed destination as needing repair before cleanup.
+        }
         if stored.isDeletedLocally {
             // Recover retention obligations only. Never import task fields, remove
             // photos, clear pending operations, or upload a tombstone's originals.
@@ -132,10 +151,10 @@ enum TaskPhotoLegacyCatchUp {
             stored.attachmentStateKnown = true
             // A legacy source tombstone can have no baseline; bind only this accepted GET.
             if stored.pendingMoveFromHref == nil, stored.etag?.isEmpty != false, !resource.etag.isEmpty { stored.etag = resource.etag }
-            try context.save()
+            try SyncStoreWriteAdmission.protecting { try context.save() }
             return nil
         }
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         let change = try apply(todo, taskID: taskID, listID: listID, accountID: accountID,
             href: expectedRequest.href, container: container,
             expectedRequest: try request(for: stored, in: context), responseScope: responseScope)
@@ -192,7 +211,7 @@ enum TaskPhotoLegacyCatchUp {
                   try !SyncPushAcknowledgement.hasRemainingDescendant(of: stored, in: context, main: main) else { return nil }
             try SyncPushAcknowledgement.finalizeDeletion(stored, in: context); deleted = true
         }
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return SyncChange(revision: 0, accountIDs: [accountID, responseScope.accountID], listIDs: [listID, sourceID],
             changedIDs: deleted ? [] : [id], deletedIDs: deleted ? [id] : [], kind: .tasks)
     }
@@ -237,7 +256,7 @@ enum TaskPhotoLegacyCatchUp {
             try TaskPhotoSyncStore.apply(data.photos, opaque: data.opaqueAttachments, to: stored, in: context, scope: source ?? stored.taskList)
             if let source { try TaskPhotoSyncStore.prepareMove(stored, source: source) }
         }
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return SyncChange(revision: 0, accountIDs: [accountID], listIDs: [listID],
             changedIDs: [taskID], deletedIDs: [], kind: .tasks)
     }

@@ -83,6 +83,31 @@ struct CalDAVDeltaTests {
         }
     }
 
+    @Test("Xandikos reports an invalid collection token with HTTP 412")
+    func preconditionFailedWithInvalidSyncToken() async {
+        let (client, base, _) = client("<error xmlns=\"DAV:\"><valid-sync-token/></error>", code: 412)
+        await #expect(throws: CalDAVSyncError.invalidSyncToken) {
+            try await client.fetchSyncDelta(baseURL: base, calendarPath: "/tasks/", syncToken: "expired", credentials: credentials)
+        }
+    }
+
+    @Test("An unrelated 412 preserves the current token", arguments: [
+        "<error xmlns=\"DAV:\"><need-privileges/></error>",
+        "<error xmlns=\"DAV:\"><valid-sync-token xmlns=\"urn:example\"/></error>"
+    ])
+    func unrelatedPreconditionFailed(_ body: String) async {
+        let (client, base, _) = client(body, code: 412)
+        do {
+            _ = try await client.fetchSyncDelta(baseURL: base, calendarPath: "/tasks/", syncToken: "current", credentials: credentials)
+            Issue.record("Expected failed delta report")
+        } catch {
+            guard case CalDAVError.serverError(statusCode: 412) = error else {
+                Issue.record("Expected the original HTTP failure, got \(error)")
+                return
+            }
+        }
+    }
+
     @Test("Discovery capability requires a successful supported report property")
     func discoveryCapability() async throws {
         let property = "<d:supported-report-set><d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report></d:supported-report-set>"

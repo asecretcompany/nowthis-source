@@ -190,7 +190,7 @@ enum SyncMoveAcknowledgement {
             if stored.remoteHref?.isEmpty != false {
                 let deletion = change(for: stored, sourceListID: snapshot.sourceListID, context: context, deleting: true)
                 try SyncPushAcknowledgement.finalizeDeletion(stored, in: context)
-                try save(context)
+                try SyncStoreWriteAdmission.protecting { try save(context) }
                 return deletion
             }
         } else {
@@ -201,7 +201,7 @@ enum SyncMoveAcknowledgement {
         stored.pendingMoveFromHref = nil
         stored.pendingMoveFromListID = nil
         try SyncResourceState.removeCapture(taskID: stored.id, in: context)
-        try save(context)
+        try SyncStoreWriteAdmission.protecting { try save(context) }
         return change(for: stored, sourceListID: snapshot.sourceListID, context: context)
     }
 
@@ -225,7 +225,7 @@ enum SyncMoveAcknowledgement {
               TaskPhotoOwnership.Scope(list: current.taskList) == snapshot.destinationScope,
               TaskMover.rollBackRefusedDelete(stored, in: context) else { return nil }
 
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
         return change(for: stored, sourceListID: snapshot.sourceListID, context: context)
     }
 

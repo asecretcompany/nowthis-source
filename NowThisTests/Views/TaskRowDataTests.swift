@@ -103,6 +103,22 @@ struct TaskRowDataTests {
         #expect(snapshot.subtasksCompleted == 1)
     }
 
+    @Test("Completed tasks with past due dates are not presented as overdue")
+    @MainActor
+    func completedTaskIsNotOverdue() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let task = TaskItem(title: "Finished", priority: .none, status: .completed)
+        task.dueDate = Date(timeIntervalSince1970: 1_700_000_000)
+        context.insert(task)
+
+        let snapshot = try #require(TaskRowData(task: task))
+        #expect(!snapshot.isOverdue)
+        task.status = .needsAction
+        let reopened = try #require(TaskRowData(task: task))
+        #expect(reopened.isOverdue)
+    }
+
     @Test("Aggregated subtask progress counts the whole hierarchy")
     @MainActor
     func snapshotAggregatesNestedSubtasks() throws {

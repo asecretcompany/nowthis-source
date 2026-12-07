@@ -8,23 +8,37 @@ struct AccountCredentialScope: Sendable, Codable, Equatable {
     let serverBaseURL: String
     let username: String
     let mode: AccountMode
+    let calDAVIdentityURL: String?
+    let calDAVIsDirectCollection: Bool?
 
-    init(id: String, serverBaseURL: String, username: String, mode: AccountMode = .nextcloud) {
+    init(
+        id: String, serverBaseURL: String, username: String, mode: AccountMode = .nextcloud,
+        calDAVIdentityURL: String? = nil, calDAVIsDirectCollection: Bool? = nil
+    ) {
         self.id = id
         self.serverBaseURL = serverBaseURL
         self.username = username
         self.mode = mode
+        self.calDAVIdentityURL = calDAVIdentityURL
+        self.calDAVIsDirectCollection = calDAVIsDirectCollection
     }
 
     init(_ account: ServerAccount) {
         self.init(id: account.id, serverBaseURL: account.serverBaseURL,
-                  username: account.username, mode: account.mode)
+                  username: account.username, mode: account.mode, calDAVIdentityURL: account.calDAVIdentityURL,
+                  calDAVIsDirectCollection: account.calDAVIsDirectCollection)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.id == rhs.id && lhs.mode == rhs.mode
-            && lhs.serverBaseURL.utf8.elementsEqual(rhs.serverBaseURL.utf8)
-            && lhs.username.utf8.elementsEqual(rhs.username.utf8)
+        guard lhs.id == rhs.id, lhs.mode == rhs.mode,
+              lhs.calDAVIsDirectCollection == rhs.calDAVIsDirectCollection,
+              lhs.serverBaseURL.utf8.elementsEqual(rhs.serverBaseURL.utf8),
+              lhs.username.utf8.elementsEqual(rhs.username.utf8) else { return false }
+        switch (lhs.calDAVIdentityURL, rhs.calDAVIdentityURL) {
+        case (nil, nil): return true
+        case let (left?, right?): return left.utf8.elementsEqual(right.utf8)
+        default: return false
+        }
     }
 }
 
@@ -34,6 +48,18 @@ struct CommittedAccountCredentials: Sendable {
 
     var davCredentials: CalDAVClient.Credentials {
         .init(username: scope.username, password: password)
+    }
+}
+
+enum CalDAVAccountVerificationError: Error, LocalizedError {
+    case identityMismatch
+
+    var errorDescription: String? {
+        String(
+            localized: "account.caldav.identityMismatch",
+            defaultValue: "These credentials open a different CalDAV account. Add it as a separate account to keep your pending changes.",
+            comment: "Account settings error when a replacement password opens a different DAV principal or home."
+        )
     }
 }
 
@@ -50,7 +76,7 @@ enum AccountCredentialAdmission: Sendable {
 /// Coordinates account lifecycle between SwiftData (metadata) and Keychain (credentials).
 ///
 /// External Keychain operations and SwiftData saves can fail independently.
-/// For Nextcloud accounts, it pairs a `ServerAccount` record in SwiftData with a password
+/// For CalDAV accounts, it pairs a `ServerAccount` record in SwiftData with a password
 /// entry in the Keychain. For Vault Mode accounts, no Keychain entry is created.
 ///
 /// **Usage:**
@@ -219,6 +245,7 @@ final class AccountManager: Observable {
             try checkCurrent()
             let staged = stagingContext()
             guard let account = try Self.account(accountID, in: staged) else { return }
+            guard account.mode != .caldav else { throw AccountCredentialDeferral.staleAccount }
             let address = try NextcloudServerAddress.parse(serverURL)
             try NextcloudDiscoverySeed.store(accountID: accountID, seed: address.discoverySeed,
                                              baseURL: address.baseURL, in: staged)
@@ -258,6 +285,7 @@ final class AccountManager: Observable {
                 throw AccountCredentialDeferral.staleAccount
             }
             guard let account else { return }
+            guard account.mode != .caldav else { throw AccountCredentialDeferral.staleAccount }
 
             if let serverURL, serverURL != account.serverBaseURL {
                 let address = try NextcloudServerAddress.parse(serverURL)
@@ -286,6 +314,78 @@ final class AccountManager: Observable {
         }
         try await updateNextcloudAccount(accountID: account.id, username: loginName, password: appPassword,
                                          expected: account)
+    }
+
+    // MARK: - Generic CalDAV
+
+    /// Creates a password-based account after successful discovery at the supplied endpoint.
+    @discardableResult
+    func addCalDAVAccount(
+        displayName: String, serverURL: URL, username: String, password: String,
+        discovery: CalDAVDiscoveryResult, storeInKeychain: Bool = true
+    ) async throws -> ServerAccount {
+        let endpoint = try CalDAVServerAddress.parse(serverURL.absoluteString).url
+        let identity = try Self.verifiedCalDAVIdentity(discovery, endpoint: endpoint)
+        let account = ServerAccount(displayName: displayName, serverBaseURL: endpoint.absoluteString,
+                                    username: username, mode: .caldav)
+        account.calDAVIdentityURL = identity
+        account.calDAVIsDirectCollection = discovery.isDirectCollection
+        account.storedAuthMethod = .manual
+        let accountID = account.id
+        return try await withAccountOperation(accountID) { checkCurrent in
+            let staged = stagingContext()
+            staged.insert(account)
+            try await commit(staged, accountID: accountID,
+                             password: storeInKeychain ? password : nil, checkCurrent: checkCurrent)
+            return try savedAccountInCallerContext(accountID)
+        }
+    }
+
+    /// An identity change requires a new account so the existing edit queue stays with its owner.
+    @discardableResult
+    func updateCalDAVAccount(
+        accountID: String, displayName: String? = nil, password: String? = nil,
+        verifiedDiscovery: CalDAVDiscoveryResult? = nil, expected: AccountCredentialScope
+    ) async throws -> ServerAccount {
+        try await withAccountOperation(accountID, deferIfBusy: true) { checkCurrent in
+            try checkCurrent()
+            let staged = stagingContext()
+            guard let account = try Self.account(accountID, in: staged),
+                  account.mode == .caldav, AccountCredentialScope(account) == expected else {
+                throw AccountCredentialDeferral.staleAccount
+            }
+            if password != nil {
+                let endpoint = try CalDAVServerAddress.parse(account.serverBaseURL).url
+                guard let verifiedDiscovery else {
+                    throw DAVDiscoveryFailure(stage: .principal, method: .propfind,
+                                              httpStatus: nil, reason: .metadataMissing)
+                }
+                let verifiedIdentity = try Self.verifiedCalDAVIdentity(verifiedDiscovery, endpoint: endpoint)
+                guard let pinnedIdentity = account.calDAVIdentityURL,
+                      pinnedIdentity.utf8.elementsEqual(verifiedIdentity.utf8),
+                      (account.calDAVIsDirectCollection ?? false) == verifiedDiscovery.isDirectCollection else {
+                    throw CalDAVAccountVerificationError.identityMismatch
+                }
+            }
+            if let displayName { account.displayName = displayName }
+            try await commit(staged, accountID: accountID, password: password, checkCurrent: checkCurrent)
+            return try savedAccountInCallerContext(accountID)
+        }
+    }
+
+    private static func verifiedCalDAVIdentity(_ discovery: CalDAVDiscoveryResult, endpoint: URL) throws -> String {
+        if let principal = discovery.principalURL, !NextcloudServerAddress.sameOrigin(endpoint, principal) {
+            throw DAVDiscoveryFailure(stage: .principal, method: .propfind, httpStatus: nil, reason: .untrustedAddress)
+        }
+        guard NextcloudServerAddress.sameOrigin(endpoint, discovery.calendarHomeURL) else {
+            throw DAVDiscoveryFailure(stage: .home, method: .propfind, httpStatus: nil, reason: .untrustedAddress)
+        }
+        guard discovery.collectionAddresses.allSatisfy({
+            NextcloudServerAddress.sameOrigin(endpoint, $0.requestURL)
+        }) else {
+            throw DAVDiscoveryFailure(stage: .collections, method: .propfind, httpStatus: nil, reason: .untrustedAddress)
+        }
+        return discovery.identityURL.absoluteString
     }
 
     // MARK: - Staged account writes
@@ -543,7 +643,14 @@ final class AccountManager: Observable {
             return try account(accountID, in: context).map(AccountCredentialScope.init)
         }
         if let expected, scope != expected { return .deferred(.staleAccount) }
-        guard let scope, scope.mode == .nextcloud else { return .missing }
+        guard let scope, scope.mode.usesCalDAVSync else { return .missing }
+        if scope.mode == .caldav {
+            guard let endpoint = URL(string: scope.serverBaseURL),
+                  let identity = scope.calDAVIdentityURL.flatMap({ URL(string: $0) }),
+                  NextcloudServerAddress.sameOrigin(endpoint, identity) else {
+                return .deferred(.staleAccount)
+            }
+        }
 
         let password = try await keychainManager.retrieve(for: accountID)
         try Task.checkCancellation()

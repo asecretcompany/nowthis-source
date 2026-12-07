@@ -17,6 +17,7 @@ struct KanbanCardData {
     let dueDate: Date?
     let isDueDateOnly: Bool
     let firstTagName: String?
+    let isCalDAVSeriesReadOnly: Bool
 
     /// Builds a snapshot from a live task, or `nil` if the task's backing row
     /// has been invalidated (deleted from the store). Reading a property of an
@@ -31,6 +32,7 @@ struct KanbanCardData {
         self.dueDate = task.dueDate
         self.isDueDateOnly = task.isDueDateOnly
         self.firstTagName = task.tags.first?.name
+        self.isCalDAVSeriesReadOnly = task.isCalDAVSeriesReadOnly
     }
 
     func dueDateLabel(timeZone: TimeZone = .current) -> String? {

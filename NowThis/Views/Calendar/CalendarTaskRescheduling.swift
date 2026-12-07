@@ -46,12 +46,7 @@ enum CalendarTaskRescheduling {
             if task.isDueDateOnly {
                 task.dueDate = DueDateHelper.dateOnlyValue(for: date, calendar: calendar)
             } else if let oldDue = task.dueDate {
-                let timeComponents = calendar.dateComponents([.hour, .minute, .second], from: oldDue)
-                var newComponents = calendar.dateComponents([.year, .month, .day], from: date)
-                newComponents.hour = timeComponents.hour
-                newComponents.minute = timeComponents.minute
-                newComponents.second = timeComponents.second
-                task.dueDate = calendar.date(from: newComponents) ?? date
+                task.dueDate = DueDateHelper.replacingDay(of: oldDue, with: date, calendar: calendar) ?? date
             } else {
                 task.dueDate = date
             }

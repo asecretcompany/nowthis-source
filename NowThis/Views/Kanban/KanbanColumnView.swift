@@ -25,6 +25,7 @@ struct KanbanColumnView: View {
     let onMove: (_ taskID: String, _ move: KanbanReorder.Move) -> Void
 
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.batchRowActions) private var batchActions
     @EnvironmentObject private var syncScheduler: SyncScheduler
     /// Captured when Move to List… is chosen, so the sheet never reads the card's model.
     @State private var moveRequest: MoveToListRequest?
@@ -48,7 +49,7 @@ struct KanbanColumnView: View {
                             let taskID = task.id
                             let persistentID = task.persistentModelID
                             let canMoveToList = MoveDestinations.canMove(task)
-                            NavigationLink(value: task) {
+                            let card = NavigationLink(value: task) {
                                 KanbanCardView(data: data)
                             }
                             .buttonStyle(.plain)
@@ -60,28 +61,31 @@ struct KanbanColumnView: View {
                             .onDisappear {
                                 cardFrames.record(nil, for: taskID)
                             }
-                            .draggable(taskID) {
-                                // Drag preview
-                                KanbanCardView(data: data)
-                                    .frame(width: 240)
-                                    .opacity(0.85)
-                            }
-                            .contextMenu {
-                                moveButtons(availableMoves(forCardAt: position), taskID: taskID)
-                                Divider()
-                                moveToListButton(taskID: taskID, persistentID: persistentID, enabled: canMoveToList)
-                            }
-                            // Every move, always, rather than the menu's
-                            // position-aware set. Actions refreshed when a card's
-                            // move changed how many it offered but not when it
-                            // changed which: a card moved from the bottom to the
-                            // top kept offering Move Up and Move to Top, and no
-                            // way down (iOS 27 simulator). A move past an end
-                            // does nothing.
-                            .accessibilityActions {
-                                moveButtons(KanbanReorder.Move.allCases, taskID: taskID)
-                                if canMoveToList {
-                                    moveToListButton(taskID: taskID, persistentID: persistentID, enabled: true)
+                            if data.isCalDAVSeriesReadOnly {
+                                card
+                            } else {
+                                card.draggable(taskID) {
+                                    KanbanCardView(data: data)
+                                        .frame(width: 240)
+                                        .opacity(0.85)
+                                }
+                                .contextMenu {
+                                    if let actions = batchActions {
+                                        PersonalQuickActionMenu(run: { actions.run(taskID, $0) }, manage: actions.manage)
+                                    }
+                                    moveButtons(availableMoves(forCardAt: position), taskID: taskID)
+                                    Divider()
+                                    moveToListButton(taskID: taskID, persistentID: persistentID, enabled: canMoveToList)
+                                }
+                                // Keep VoiceOver's actions fixed across reorders. A move past an end is a no-op.
+                                .accessibilityActions {
+                                    if let actions = batchActions {
+                                        PersonalQuickActionButtons(run: { actions.run(taskID, $0) }, manage: actions.manage)
+                                    }
+                                    moveButtons(KanbanReorder.Move.allCases, taskID: taskID)
+                                    if canMoveToList {
+                                        moveToListButton(taskID: taskID, persistentID: persistentID, enabled: true)
+                                    }
                                 }
                             }
                         }

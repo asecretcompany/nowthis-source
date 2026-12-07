@@ -63,6 +63,7 @@ actor SyncEngine {
     /// `BackgroundSyncManager` to check if a sync is in progress.
     var isSyncInProgress: Bool { isRunning }
 
+    private let writeAssertions: SyncStoreWriteAdmission.Operations?
     private let inboundSave: @MainActor @Sendable (ModelContext) throws -> Void
     private let calDAVClient: CalDAVClient
     private let taskPhotoSync: TaskPhotoSync
@@ -78,7 +79,9 @@ actor SyncEngine {
          taskPhotoVaultMoves: TaskPhotoVaultMoves = TaskPhotoVaultMoves(),
          taskPhotoCache: TaskPhotoCache = TaskPhotoOriginals.cache,
          now: @escaping @Sendable () -> Date = { Date() },
-         inboundSave: @escaping @MainActor @Sendable (ModelContext) throws -> Void = { try $0.save() }) {
+         inboundSave: @escaping @MainActor @Sendable (ModelContext) throws -> Void = { try $0.save() },
+         writeAssertions: SyncStoreWriteAdmission.Operations? = nil) {
+        self.writeAssertions = writeAssertions
         self.inboundSave = inboundSave
         self.calDAVClient = calDAVClient
         self.taskPhotoSync = taskPhotoSync
@@ -159,6 +162,7 @@ actor SyncEngine {
     }
     private func removeProgressObserver(_ id: UUID) { progressObservers.removeValue(forKey: id) }
     private func reportProgress(_ value: SyncProgress) {
+        SyncLog.current?.record(.phase(value.stage, completed: value.completed, total: value.total))
         for observer in progressObservers.values { observer.yield(value) }
     }
 
@@ -172,9 +176,9 @@ actor SyncEngine {
 
     /// Capture IDs before saving; publish only after the store accepts the transaction.
     private func saveAndPublish(_ context: ModelContext) throws {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
-        defer { section?.end() }
         try Task.checkCancellation()
+        let section = try SyncStoreWriteAdmission.begin()
+        defer { section?.end() }
         guard context.hasChanges else { return }
         let inserts = context.insertedModelsArray.compactMap { $0 as? TaskItem }
         let updates = context.changedModelsArray.compactMap { $0 as? TaskItem }
@@ -244,7 +248,8 @@ actor SyncEngine {
             return
         }
         let underlying = (error as? OtherAccountSyncFailure)?.underlying ?? error
-        if let failure = SyncFailure.from(underlying) { lastOutcome.failures.append(failure) }
+        let failure = SyncFailure.from(underlying)
+        if let failure { lastOutcome.failures.append(failure) }
         lastOutcome.status = .partial
         if let dav = error as? CalDAVError {
             switch dav {
@@ -252,12 +257,16 @@ actor SyncEngine {
             default: break
             }
         }
+        if let failure {
+            SyncLog.current?.record(.failure(failure.category, reason: failure.diagnosticReason))
+        }
     }
 
     /// A run's registered models can outlive account deletion during an await.
     /// List operations also pin the account settings used when discovery began.
     private func requireLiveAccount(_ accountID: String, container: ModelContainer,
                                     matching scope: ListAccountScope? = nil) throws {
+        try SyncStoreWriteAdmission.foreground?.checkAdmission()
         let section = try BackgroundRunBudget.current?.beginCriticalSection()
         defer { section?.end() }
         try Task.checkCancellation()
@@ -328,10 +337,27 @@ actor SyncEngine {
         isRunning = true
         beginOutcome()
         defer { isRunning = false; for observer in progressObservers.values { observer.yield(nil) } }
-        return try await captureServerDeferrals(accountID: accountID) {
-            try await performFullSyncRun(accountID: accountID, serverBaseURL: serverBaseURL,
-                credentials: credentials, modelContainer: modelContainer,
-                syncWindowMonths: syncWindowMonths, reconcileNotifications: reconcileNotifications)
+        do {
+            let writes: SyncStoreWriteAdmission.ForegroundRun?
+            if BackgroundRunBudget.current != nil {
+                writes = nil
+            } else if let writeAssertions {
+                writes = .init(assertions: writeAssertions)
+            } else {
+                writes = .init(assertions: await SyncStoreWriteAdmission.Operations.system())
+            }
+            return try await SyncStoreWriteAdmission.$foreground.withValue(writes) {
+                try await captureServerDeferrals(accountID: accountID) {
+                    try await performFullSyncRun(accountID: accountID, serverBaseURL: serverBaseURL,
+                        credentials: credentials, modelContainer: modelContainer,
+                        syncWindowMonths: syncWindowMonths, reconcileNotifications: reconcileNotifications)
+                }
+            }
+        } catch {
+            if let log = SyncLog.current, let failure = SyncFailure.from(error) {
+                log.record(.failure(failure.category, reason: failure.diagnosticReason))
+            }
+            throw error
         }
     }
 
@@ -347,6 +373,7 @@ actor SyncEngine {
         // This is the fix for the 0x8BADF00D watchdog crash: heavy task
         // iteration no longer blocks the main thread.
         var bgContext = ModelContext(modelContainer)
+        bgContext.autosaveEnabled = false
 
         defer {
             // Keep SQL to direct fields; older runtimes cannot lower two optional joins.
@@ -384,44 +411,47 @@ actor SyncEngine {
             }
             // Discover first, then push local lists and rediscover so newly created lists
             // participate in this run. Validate identities before any reconciliation.
-            let address = try NextcloudDiscoverySeed.address(accountID: accountID, serverURL: serverBaseURL, in: bgContext)
             let discovery = CalDAVDiscovery(client: calDAVClient, validateAccount: {
                 try await self.requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             })
-            let initial = try await discovery.discover(address: address, credentials: credentials)
+            let initial = try await discoverCalendars(discovery, account: accountScope,
+                credentials: credentials, context: bgContext)
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
-            let beforeWrites = ModelContext(modelContainer)
-            guard let writeAccount = try beforeWrites.fetch(accountDescriptor).first,
-                  accountScope.matches(writeAccount) else { throw CancellationError() }
-            _ = try CalDAVDiscovery.preservingStorageIdentities(initial.calendars,
-                existingHrefs: writeAccount.taskLists.map(\.serverURL), baseURL: serverBaseURL)
-            let pendingCreationIDs = writeAccount.taskLists.filter { $0.serverURL.isEmpty }.map(\.id)
-            let deferredMetadata = try await pushNewLists(pendingCreationIDs, accountScope: accountScope,
-                baseURL: serverBaseURL, discovery: initial, credentials: credentials, container: modelContainer)
-            let metadataContext = ModelContext(modelContainer)
-            guard let metadataAccount = try metadataContext.fetch(accountDescriptor).first,
-                  accountScope.matches(metadataAccount) else { throw CancellationError() }
-            let editedListIDs = metadataAccount.taskLists.filter {
-                !$0.serverURL.isEmpty && $0.isMetadataDirty && !deferredMetadata.contains($0.id)
-            }.map(\.id)
-            try await pushListMetadata(editedListIDs, accountScope: accountScope, baseURL: serverBaseURL,
-                credentials: credentials, container: modelContainer)
-            try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
-            let refreshed: CalDAVDiscoveryResult
-            if !pendingCreationIDs.isEmpty || !editedListIDs.isEmpty {
-                refreshed = try await discovery.refreshCalendars(homeURL: initial.calendarHomeURL,
-                    allowedOrigin: address.baseURL, credentials: credentials, principalURL: initial.principalURL)
-            } else {
-                refreshed = initial
+            var refreshed = initial
+            if accountScope.mode.supportsNextcloudServices {
+                let beforeWrites = ModelContext(modelContainer)
+                guard let writeAccount = try beforeWrites.fetch(accountDescriptor).first,
+                      accountScope.matches(writeAccount) else { throw CancellationError() }
+                _ = try CalDAVDiscovery.preservingStorageIdentities(initial.calendars,
+                    existingHrefs: writeAccount.taskLists.map(\.serverURL), baseURL: serverBaseURL)
+                let pendingCreationIDs = writeAccount.taskLists.filter { $0.serverURL.isEmpty }.map(\.id)
+                let deferredMetadata = try await pushNewLists(pendingCreationIDs, accountScope: accountScope,
+                    baseURL: serverBaseURL, discovery: initial, credentials: credentials, container: modelContainer)
+                let metadataContext = ModelContext(modelContainer)
+                guard let metadataAccount = try metadataContext.fetch(accountDescriptor).first,
+                      accountScope.matches(metadataAccount) else { throw CancellationError() }
+                let editedListIDs = metadataAccount.taskLists.filter {
+                    !$0.serverURL.isEmpty && $0.isMetadataDirty && !deferredMetadata.contains($0.id)
+                }.map(\.id)
+                try await pushListMetadata(editedListIDs, accountScope: accountScope, baseURL: serverBaseURL,
+                    credentials: credentials, container: modelContainer)
+                try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
+                if !pendingCreationIDs.isEmpty || !editedListIDs.isEmpty {
+                    refreshed = try await discovery.refreshCalendars(homeURL: initial.calendarHomeURL,
+                        allowedOrigin: initial.calendarHomeURL, credentials: credentials, principalURL: initial.principalURL)
+                }
             }
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             bgContext = ModelContext(modelContainer)
+            bgContext.autosaveEnabled = false
             guard let refreshedAccount = try bgContext.fetch(accountDescriptor).first,
                   accountScope.matches(refreshedAccount) else { throw CancellationError() }
             account = refreshedAccount
             let discovered = try CalDAVDiscovery.preservingStorageIdentities(refreshed.calendars,
                 existingHrefs: account.taskLists.map(\.serverURL), baseURL: serverBaseURL)
-            let held = try heldCreationHrefs(in: discovered.live, homeURL: refreshed.calendarHomeURL, account: account)
+            let held = accountScope.mode.supportsNextcloudServices
+                ? try heldCreationHrefs(in: discovered.live, homeURL: refreshed.calendarHomeURL, account: account)
+                : []
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             lastTrashedLists = discovered.trashed.map(TrashedList.init)
 
@@ -439,9 +469,11 @@ actor SyncEngine {
                 }
             }
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
-            try await probeMissingPhotoLists(accountID: accountID,
-                livePaths: Set(discovered.live.map(\.href)), baseURL: serverBaseURL,
-                credentials: credentials, container: modelContainer)
+            if accountScope.mode.supportsNextcloudServices {
+                try await probeMissingPhotoLists(accountID: accountID,
+                    livePaths: Set(discovered.live.map(\.href)), baseURL: serverBaseURL,
+                    credentials: credentials, container: modelContainer)
+            }
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
 
             // Clean up any duplicate TaskItems that accumulated from prior syncs.
@@ -467,8 +499,19 @@ actor SyncEngine {
 
             // Vault moves have no destination PUT to trigger catch-up. Capture their
             // source data before any source DELETE can make that data unrecoverable.
+            let sourceListIDs: Set<String>
+            if accountScope.mode == .caldav {
+                let writablePaths = Set(discovered.live.filter { !$0.isReadOnly }.map(\.href))
+                sourceListIDs = Set(account.taskLists.filter { writablePaths.contains($0.serverURL) }.map(\.id))
+                let blocked = Set(account.taskLists.map(\.id)).subtracting(sourceListIDs)
+                if !blocked.isEmpty, !PendingMoveSweep.candidates(sourceListIDs: blocked, in: bgContext).isEmpty {
+                    try recordOperationFailure(CalDAVError.forbidden)
+                }
+            } else {
+                sourceListIDs = Set(account.taskLists.map(\.id))
+            }
             let legacyMoves = PendingMoveSweep.candidates(
-                sourceListIDs: Set(account.taskLists.map(\.id)), in: bgContext, requiringReady: false)
+                sourceListIDs: sourceListIDs, in: bgContext, requiringReady: false)
                 .compactMap { task -> (String, String, String)? in
                     guard let list = task.taskList, let accountID = list.account?.id else { return nil }
                     return (task.id, list.id, accountID)
@@ -488,37 +531,38 @@ actor SyncEngine {
             // Step 4: Remove the copies moved tasks left in this account's lists. After
             // every push, so a moved task is never absent from the server. Runs on every
             // sync, not only after an inbound pull: a move is an outbound change.
-            do {
-                let changed = try await taskPhotoVaultMoves.prepare(accountID: accountID,
-                    access: PhotoServerAccess(baseURL: serverBaseURL, username: credentials.username,
-                        password: credentials.password), container: modelContainer)
-                if !changed.isEmpty {
-                    let scopes = try await MainActor.run { () throws -> (Set<String>, Set<String>) in
-                        let context = ModelContext(modelContainer)
-                        var listIDs = Set<String>()
-                        var accountIDs: Set<String> = [accountID]
-                        for id in changed {
-                            guard let task = try context.fetch(FetchDescriptor<TaskItem>(
-                                predicate: #Predicate { $0.id == id })).first else { continue }
-                            if let list = task.taskList {
-                                listIDs.insert(list.id)
-                                if let account = list.account { accountIDs.insert(account.id) }
+            if accountScope.mode.supportsNextcloudServices {
+                do {
+                    let changed = try await taskPhotoVaultMoves.prepare(accountID: accountID,
+                        access: PhotoServerAccess(baseURL: serverBaseURL, username: credentials.username,
+                            password: credentials.password), container: modelContainer)
+                    if !changed.isEmpty {
+                        let scopes = try await MainActor.run { () throws -> (Set<String>, Set<String>) in
+                            let context = ModelContext(modelContainer)
+                            var listIDs = Set<String>()
+                            var accountIDs: Set<String> = [accountID]
+                            for id in changed {
+                                guard let task = try context.fetch(FetchDescriptor<TaskItem>(
+                                    predicate: #Predicate { $0.id == id })).first else { continue }
+                                if let list = task.taskList {
+                                    listIDs.insert(list.id)
+                                    if let account = list.account { accountIDs.insert(account.id) }
+                                }
+                                if let source = task.pendingMoveFromListID { listIDs.insert(source) }
                             }
-                            if let source = task.pendingMoveFromListID { listIDs.insert(source) }
+                            return (listIDs, accountIDs)
                         }
-                        return (listIDs, accountIDs)
+                        publishExternalChange(SyncChange(revision: 0, accountIDs: scopes.1,
+                            listIDs: scopes.0, changedIDs: changed, deletedIDs: [], kind: .tasks))
                     }
-                    publishExternalChange(SyncChange(revision: 0, accountIDs: scopes.1,
-                        listIDs: scopes.0, changedIDs: changed, deletedIDs: [], kind: .tasks))
-                }
-            } catch { try recordOperationFailure(error) }
+                } catch { try recordOperationFailure(error) }
+            }
 
             try requireLiveAccount(accountID, container: modelContainer)
             do { try PendingMoveSweep.clearOrphans(in: bgContext) }
             catch { try recordOperationFailure(error) }
             let movedOut = PendingMoveSweep.candidates(
-                sourceListIDs: Set(account.taskLists.map(\.id)),
-                in: bgContext
+                sourceListIDs: sourceListIDs, in: bgContext
             ).filter { !failedLegacyMoves.contains($0.id) }
             if !movedOut.isEmpty {
                 // Save source scopes before the sweep clears the move markers.
@@ -555,26 +599,28 @@ actor SyncEngine {
                 try Task.checkCancellation()
             }
 
-            // Cleanup scans are deferred until the runner finds mature queued originals.
-            // Include every live collection, even collections outside the local sync window,
-            // and the queued source collection before deciding an original is unreferenced.
-            let client = calDAVClient
-            let livePaths = Set(discovered.live.map(\.href))
-            do {
-                _ = try await taskPhotoCleanup.run(accountID: accountID,
-                    access: PhotoServerAccess(baseURL: serverBaseURL, username: credentials.username,
-                        password: credentials.password), container: modelContainer) { sourcePath in
-                    var references = Set<String>()
-                    for path in livePaths.union([sourcePath]).sorted() {
-                        try Task.checkCancellation()
-                        references.formUnion(try await TaskPhotoReferenceScanner.scan(client: client,
-                            baseURL: serverBaseURL, calendarPath: path, credentials: credentials))
+            if accountScope.mode.supportsNextcloudServices {
+                // Cleanup scans are deferred until the runner finds mature queued originals.
+                // Include every live collection, even collections outside the local sync window,
+                // and the queued source collection before deciding an original is unreferenced.
+                let client = calDAVClient
+                let livePaths = Set(discovered.live.map(\.href))
+                do {
+                    _ = try await taskPhotoCleanup.run(accountID: accountID,
+                        access: PhotoServerAccess(baseURL: serverBaseURL, username: credentials.username,
+                            password: credentials.password), container: modelContainer) { sourcePath in
+                        var references = Set<String>()
+                        for path in livePaths.union([sourcePath]).sorted() {
+                            try Task.checkCancellation()
+                            references.formUnion(try await TaskPhotoReferenceScanner.scan(client: client,
+                                baseURL: serverBaseURL, calendarPath: path, credentials: credentials))
+                        }
+                        return references
                     }
-                    return references
-                }
-            } catch { try recordOperationFailure(error) }
+                } catch { try recordOperationFailure(error) }
 
-            try await TaskPhotoAccessMaintenance.prune(container: modelContainer, cache: taskPhotoCache)
+                try await TaskPhotoAccessMaintenance.prune(container: modelContainer, cache: taskPhotoCache)
+            }
 
             // Update last sync time
             try requireLiveAccount(accountID, container: modelContainer)
@@ -584,8 +630,8 @@ actor SyncEngine {
             // Awaited, not fired and forgotten: the background caller reports its BGTask
             // complete as soon as this returns and iOS suspends the process immediately after,
             // so an unstructured Task here was a race against suspension.
+            try SyncStoreWriteAdmission.foreground?.checkAdmission()
             if reconcileNotifications { await ReminderScheduler.reconcileNow(modelContainer: modelContainer) }
-
             setState(.idle)
 
         } catch is CancellationError {
@@ -718,11 +764,11 @@ actor SyncEngine {
             if credentialGate.shouldSkip(authScope) {
                 throw CalDAVError.unauthorized
             }
-            let address = try NextcloudDiscoverySeed.address(accountID: accountID, serverURL: baseURL, in: bgContext)
             let discovery = CalDAVDiscovery(client: calDAVClient, validateAccount: {
                 try await self.requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             })
-            let result = try await discovery.discover(address: address, credentials: credentials)
+            let result = try await discoverCalendars(discovery, account: accountScope,
+                credentials: credentials, context: bgContext)
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             bgContext = ModelContext(modelContainer)
             bgContext.autosaveEnabled = false
@@ -732,7 +778,9 @@ actor SyncEngine {
             }
             let discovered = try CalDAVDiscovery.preservingStorageIdentities(result.calendars,
                 existingHrefs: account.taskLists.map(\.serverURL), baseURL: baseURL)
-            let held = try heldCreationHrefs(in: discovered.live, homeURL: result.calendarHomeURL, account: account)
+            let held = accountScope.mode.supportsNextcloudServices
+                ? try heldCreationHrefs(in: discovered.live, homeURL: result.calendarHomeURL, account: account)
+                : []
             try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
             lastTrashedLists = discovered.trashed.map(TrashedList.init)
 
@@ -762,7 +810,8 @@ actor SyncEngine {
                 let photoScope = TaskPhotoOwnership.Scope(accountID: accountID, listID: listID,
                     collectionPath: remoteCal.href, serverBaseURL: baseURL, username: credentials.username)
                 try saveAndPublish(bgContext)
-                if try await restorePhotoAccess(scope: photoScope, container: modelContainer) {
+                if accountScope.mode.supportsNextcloudServices,
+                   try await restorePhotoAccess(scope: photoScope, container: modelContainer) {
                     inboundChanged = true
                 }
                 try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
@@ -770,15 +819,17 @@ actor SyncEngine {
                 do {
                     let pull = try await pullCalendarCheckingPhotoAccess(remoteCal: remoteCal,
                         scope: photoScope, credentials: credentials,
-                        container: modelContainer, months: syncWindowMonths, repairCategories: repair)
+                        container: modelContainer, months: syncWindowMonths, repairCategories: repair,
+                        checksNextcloudPhotoAccess: accountScope.mode.supportsNextcloudServices)
                     inboundChanged = inboundChanged || pull.changed
+                    if repair && pull.finishedCategoryRepair { Self.markCategoriesCaughtUp(listID: listID) }
                 } catch {
                     guard Self.isDefinitiveCollectionDenial(error) else { throw error }
                     try recordOperationFailure(error)
                     continue
                 }
                 try requireLiveAccount(accountID, container: modelContainer, matching: accountScope)
-                if repair { Self.markCategoriesCaughtUp(listID: listID) }
+
 
             }
 
@@ -927,33 +978,38 @@ actor SyncEngine {
         let photoScope = TaskPhotoOwnership.Scope(accountID: expectedAccountID, listID: expectedListID,
             collectionPath: remoteCal.href, serverBaseURL: baseURL, username: credentials.username)
         try saveAndPublish(modelContext)
-        let restoredPhotoAccess = try await restorePhotoAccess(scope: photoScope,
-            container: modelContext.container)
+        let supportsNextcloudServices = accountScope.mode.supportsNextcloudServices
+        let restoredPhotoAccess = if supportsNextcloudServices {
+            try await restorePhotoAccess(scope: photoScope, container: modelContext.container)
+        } else { false }
         try requireLiveAccount(expectedAccountID, container: modelContext.container, matching: accountScope)
 
         let owesCategoriesCatchUp = Self.categoriesCatchUpPending(listID: expectedListID)
         let pull = try await pullCalendarCheckingPhotoAccess(remoteCal: remoteCal,
             scope: photoScope, credentials: credentials,
             container: modelContext.container, months: syncWindowMonths,
-            repairCategories: owesCategoriesCatchUp)
+            repairCategories: owesCategoriesCatchUp, checksNextcloudPhotoAccess: supportsNextcloudServices)
         try requireLiveAccount(expectedAccountID, container: modelContext.container, matching: accountScope)
 
-        let photosChanged = try await synchronizePhotos(listID: expectedListID,
-            accountID: expectedAccountID, baseURL: baseURL, credentials: credentials,
-            container: modelContext.container)
+        let photosChanged = if supportsNextcloudServices {
+            try await synchronizePhotos(listID: expectedListID, accountID: expectedAccountID,
+                baseURL: baseURL, credentials: credentials, container: modelContext.container)
+        } else { false }
         try requireLiveAccount(expectedAccountID, container: modelContext.container)
         let inboundChanged = pull.changed || photosChanged || restoredPhotoAccess
 
+        let canWrite = accountScope.mode != .caldav || !remoteCal.isReadOnly
+
         // Push local dirty tasks (with per-task error isolation)
         let dirtyTasks = findDirtyTasks(for: taskList, modelContext: modelContext)
-        for localTask in dirtyTasks {
+        for localTask in dirtyTasks where canWrite {
             try Task.checkCancellation()
             do {
                 try await pushLocalTask(
                     localTask,
                     expectedListID: expectedListID, expectedAccountID: expectedAccountID,
                     calendarPath: remoteCal.href,
-                    baseURL: baseURL,
+                    mode: accountScope.mode, baseURL: baseURL,
                     credentials: credentials,
                     modelContext: modelContext
                 )
@@ -967,14 +1023,15 @@ actor SyncEngine {
 
         // Push local deletions (with per-task error isolation)
         let deletedTasks = findDeletedTasks(for: taskList, modelContext: modelContext)
-        for deletedTask in deletedTasks {
+        for deletedTask in deletedTasks where canWrite {
             try Task.checkCancellation()
             do {
                 try await pushDeletion(
                     deletedTask.id,
                     expectedListID: expectedListID, expectedAccountID: expectedAccountID,
-                    baseURL: baseURL,
+                    mode: accountScope.mode, baseURL: baseURL,
                     credentials: credentials,
+                    syncWindowMonths: syncWindowMonths,
                     container: modelContext.container
                 )
             } catch {
@@ -985,18 +1042,23 @@ actor SyncEngine {
             try requireLiveAccount(expectedAccountID, container: modelContext.container)
         }
 
+        if !canWrite && (!dirtyTasks.isEmpty || !deletedTasks.isEmpty) {
+            try recordOperationFailure(CalDAVError.forbidden)
+        }
         if pull.didPull {
-            let metadataContext = ModelContext(modelContext.container)
-            metadataContext.autosaveEnabled = false
-            let listPredicate = #Predicate<TaskList> { $0.id == expectedListID }
-            if let currentList = try metadataContext.fetch(FetchDescriptor(predicate: listPredicate)).first {
-                currentList.lastFullPullDate = Date()
-                currentList.syncCTag = (!dirtyTasks.isEmpty || !deletedTasks.isEmpty) ? nil : remoteCal.ctag
-                try metadataContext.save()
+            try SyncStoreWriteAdmission.protecting {
+                let metadataContext = ModelContext(modelContext.container)
+                metadataContext.autosaveEnabled = false
+                let listPredicate = #Predicate<TaskList> { $0.id == expectedListID }
+                if let currentList = try metadataContext.fetch(FetchDescriptor(predicate: listPredicate)).first {
+                    currentList.lastFullPullDate = Date()
+                    currentList.syncCTag = canWrite && (!dirtyTasks.isEmpty || !deletedTasks.isEmpty) ? nil : remoteCal.ctag
+                    try metadataContext.save()
+                }
             }
         }
         // Recorded only once what it added is saved; a pass that threw is still owed.
-        if owesCategoriesCatchUp {
+        if owesCategoriesCatchUp && pull.finishedCategoryRepair {
             Self.markCategoriesCaughtUp(listID: taskList.id)
         }
         return inboundChanged
@@ -1005,18 +1067,21 @@ actor SyncEngine {
     private struct CalendarPullResult {
         let changed: Bool
         let didPull: Bool
+        var finishedCategoryRepair = true
     }
 
     /// Shared bounded bootstrap/delta path. No full-body array survives between batches.
     private func pullCalendar(remoteCal: CalDAVClient.RemoteCalendar, resourceScope: TaskPhotoOwnership.Scope,
         credentials: CalDAVClient.Credentials, container: ModelContainer,
-        months: Int, repairCategories: Bool) async throws -> CalendarPullResult {
+        months: Int, repairCategories: Bool, preservesNextcloudOriginalsAsOpaque: Bool) async throws -> CalendarPullResult {
         let accountID = resourceScope.accountID
         let listID = resourceScope.listID
         let baseURL = resourceScope.serverBaseURL
         let scope = SyncCollectionPuller.Scope(accountID: accountID, listID: listID, historyScope: String(months))
         let key = SyncImportCheckpoint.identity(accountID: accountID, listID: listID,
             baseURL: baseURL, username: resourceScope.username, months: months)
+        let holdKey = SyncImportCheckpoint.holdIdentity(accountID: accountID, listID: listID,
+            baseURL: baseURL, username: resourceScope.username)
         let (checkpoint, repair, classification, aliases) = try BackgroundRunBudget.protectingCurrent {
             let read = ModelContext(container)
             let list = try resourceScope.requireList(in: read)
@@ -1029,38 +1094,82 @@ actor SyncEngine {
         }
         let cache = ICalendarParser.FormatterCache()
         let writer = await SyncInboundBatchWriter(container: container, listID: listID, expectedAccountID: accountID,
-            checkpointID: key, needsParentResolution: checkpoint?.hasCompletedBaseline != true,
+            checkpointID: key, holdID: holdKey, needsParentResolution: checkpoint?.hasCompletedBaseline != true,
             photoScope: resourceScope, save: inboundSave)
+        let existingHolds = try SyncImportCheckpoint.heldResources(id: holdKey, in: ModelContext(container))
+        let recheckHolds = existingHolds.values.contains(where: \.requiresIntegrityPull)
         let puller = SyncCollectionPuller(client: calDAVClient, now: now)
         let before = lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount
         let result = try await puller.pull(baseURL: baseURL, calendar: remoteCal, credentials: credentials,
             scope: scope, checkpoint: checkpoint,
-            forceIntegrity: repair || !classification.isEmpty, forceBodies: repair,
+            forceIntegrity: repair || !classification.isEmpty || recheckHolds, forceBodies: repair,
             callbacks: .init(
                 progress: { [self] stage, completed, total in
                     await self.reportProgress(.init(accountID: accountID, listID: listID, stage: stage, completed: completed, total: total))
                 },
+                deferSizeRetry: { [now] member, localLimit, retryDeadline in
+                    try SyncStoreWriteAdmission.protecting {
+                        try SyncResourceState.recordSizeLimit(member, in: resourceScope, now: now(), container: container, localLimit: localLimit, retryDeadline: retryDeadline)
+                    }
+                },
+                readBackoffs: { [now] members in
+                    try BackgroundRunBudget.protectingCurrent {
+                        try SyncResourceState.readBackoffs(members, in: resourceScope, now: now(), container: container)
+                    }
+                },
+                deferMemberRetry: { [now] member, status, reportResponseStatus in
+                    try SyncStoreWriteAdmission.protecting {
+                        try SyncResourceState.recordUnavailable(member, status: status, in: resourceScope,
+                            now: now(), container: container, reportResponseStatus: reportResponseStatus)
+                    }
+                },
                 manifestInventory: {
-                    try Self.manifestInventory(id: key, scope: resourceScope, classification: classification, container: container)
+                    try Self.manifestInventory(id: key, holdID: holdKey, scope: resourceScope, classification: classification, container: container)
                 },
                 deltaInventory: { hrefs in
-                    try Self.deltaInventory(id: key, scope: resourceScope, hrefs: hrefs, aliases: aliases, container: container)
+                    try Self.deltaInventory(id: key, holdID: holdKey, scope: resourceScope, hrefs: hrefs, aliases: aliases, container: container)
                 },
                 applyBodies: { [self] bodies in
-                    try await self.applyPullBodies(bodies, writer: writer, months: months, repairCategories: repair, cache: cache)
-                    try await self.markPullBodiesAccounted(bodies, id: key, scope: resourceScope, container: container)
+                    let holds = try SyncImportCheckpoint.heldResources(id: holdKey, hrefs: bodies.map(\.href), in: ModelContext(container))
+                    let repairsRecoveredHold = bodies.contains { holds[$0.href] != nil }
+                    let accepted = try await self.applyPullBodies(bodies, writer: writer, months: months,
+                        repairCategories: repair || repairsRecoveredHold, cache: cache,
+                        preservesNextcloudOriginalsAsOpaque: preservesNextcloudOriginalsAsOpaque)
+                    try await self.markPullBodiesAccounted(accepted, id: key, scope: resourceScope, container: container)
                 },
                 deleteExplicit: { [self] hrefs in
-                    try await writer.deleteExplicit(hrefs, onCommit: { await self.publishBatch($0) })
+                    if try Self.hasWeakHold(id: holdKey, container: container) { return }
+                    // Delta hrefs are canonical. Older rows may still use a relative or absolute spelling.
+                    let spellings = Set(hrefs).union(hrefs.flatMap { aliases[$0] ?? [] })
+                    try await writer.deleteExplicit(Array(spellings), onCommit: { await self.publishBatch($0) })
                     try await self.removePullReceipts(hrefs, id: key, scope: resourceScope, container: container)
+                    try await self.removePullReceipts(hrefs, id: holdKey, scope: resourceScope, container: container)
                 },
                 reconcileCompleteManifest: { [self] manifest, accountedHrefs in
-                    try await writer.resolveParents(onCommit: { await self.publishBatch($0) })
-                    try await writer.reconcileManifest(manifest, onCommit: { await self.publishBatch($0) })
+                    let holds = try SyncImportCheckpoint.heldResources(id: holdKey, in: ModelContext(container))
                     let present = Set(manifest.map(\.href))
+                    let absentWeak = holds.filter { $0.value.etag.hasPrefix("W/") && !present.contains($0.key) }.map(\.key)
+                    if !absentWeak.isEmpty {
+                        try await self.requirePhotoProbeScope(resourceScope, container: container)
+                        for start in stride(from: 0, to: absentWeak.count, by: 100) {
+                            let batch = Array(absentWeak[start..<min(start + 100, absentWeak.count)])
+                            let confirmed = try await self.calDAVClient.confirmedMissingTaskHrefs(baseURL: baseURL, calendarPath: remoteCal.href,
+                                hrefs: batch, credentials: credentials)
+                            try await self.removePullReceipts(Array(confirmed), id: holdKey, scope: resourceScope, container: container)
+                        }
+                    }
+                    if try Self.hasWeakHold(id: holdKey, container: container) { return }
+                    try await writer.resolveParents(onCommit: { await self.publishBatch($0) })
+                    try await writer.reconcileManifest(manifest, confirmMissing: { hrefs in
+                        try await self.requirePhotoProbeScope(resourceScope, container: container)
+                        return try await self.calDAVClient.confirmedMissingTaskHrefs(baseURL: baseURL, calendarPath: remoteCal.href,
+                            hrefs: hrefs, credentials: credentials)
+                    }, onCommit: { await self.publishBatch($0) })
                     try await self.removePullReceipts(Array(accountedHrefs.subtracting(present)), id: key, scope: resourceScope, container: container)
+                    try await self.removePullReceipts(Array(Set(holds.keys).subtracting(present)), id: holdKey, scope: resourceScope, container: container)
                 },
                 commitCheckpoint: { [self] checkpoint in
+                    if try Self.hasWeakHold(id: holdKey, container: container) { return }
                     // Delta pages need parent wiring as well, before their token is durable.
                     try await writer.resolveParents(onCommit: { await self.publishBatch($0) })
                     try await self.commitPullCheckpoint(checkpoint, id: key, scope: resourceScope, container: container)
@@ -1068,12 +1177,24 @@ actor SyncEngine {
         // An unchanged CTag returns without a checkpoint callback. Durable
         // local parent work still needs to drain and announce its committed IDs.
         try await writer.resolveParents(onCommit: { await self.publishBatch($0) })
+        let outstanding = try SyncImportCheckpoint.heldResources(id: holdKey, in: ModelContext(container))
+        for reason in Set(outstanding.values.map(\.reason)).sorted(by: { $0.rawValue < $1.rawValue }) {
+            let failure = SyncFailure.heldResource(reason)
+            lastOutcome.status = .partial
+            lastOutcome.failures.append(failure)
+            SyncLog.current?.record(.failure(failure.category, reason: failure.diagnosticReason))
+        }
+        let hasWeakHold = outstanding.values.contains { $0.etag.hasPrefix("W/") }
         return CalendarPullResult(
             changed: before != lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount,
-            didPull: result.didPull)
+            didPull: result.didPull && !hasWeakHold)
     }
 
-    private nonisolated static func manifestInventory(id: String, scope: TaskPhotoOwnership.Scope,
+    private nonisolated static func hasWeakHold(id: String, container: ModelContainer) throws -> Bool {
+        try SyncImportCheckpoint.heldResources(id: id, in: ModelContext(container)).values.contains(where: { $0.etag.hasPrefix("W/") })
+    }
+
+    private nonisolated static func manifestInventory(id: String, holdID: String, scope: TaskPhotoOwnership.Scope,
         classification: Set<String>, container: ModelContainer) throws -> SyncCollectionPuller.Inventory {
         try BackgroundRunBudget.protectingCurrent {
             let context = ModelContext(container)
@@ -1082,11 +1203,15 @@ actor SyncEngine {
             let tasks = try context.fetch(FetchDescriptor<TaskItem>(predicate: #Predicate { $0.taskList?.id == listID }))
             PerformanceTrace.record(.matchingTaskInventory, rows: tasks.count)
             let accounted = try SyncImportCheckpoint.accountedETags(id: id, container: container)
-            return try matchInventory(tasks: tasks, accounted: accounted, scope: scope, invalidated: classification)
+            var inventory = try matchInventory(tasks: tasks, accounted: accounted, scope: scope, invalidated: classification)
+            let allHolds = try SyncImportCheckpoint.heldResources(id: holdID, in: context)
+            for href in allHolds.keys { inventory.knownETags.removeValue(forKey: href) }
+            inventory.heldETags = allHolds.filter { $0.value.isCached }.mapValues(\.etag)
+            return inventory
         }
     }
 
-    private nonisolated static func deltaInventory(id: String, scope: TaskPhotoOwnership.Scope,
+    private nonisolated static func deltaInventory(id: String, holdID: String, scope: TaskPhotoOwnership.Scope,
         hrefs: [String], aliases: [String: Set<String>], container: ModelContainer) throws -> SyncCollectionPuller.Inventory {
         try BackgroundRunBudget.protectingCurrent {
             let context = ModelContext(container)
@@ -1104,7 +1229,11 @@ actor SyncEngine {
                 tasks.append(contentsOf: rows)
             }
             let accounted = try SyncImportCheckpoint.accountedETags(id: id, hrefs: hrefs, in: context)
-            return try matchInventory(tasks: tasks, accounted: accounted, scope: scope, invalidated: [])
+            var inventory = try matchInventory(tasks: tasks, accounted: accounted, scope: scope, invalidated: [])
+            let allHolds = try SyncImportCheckpoint.heldResources(id: holdID, hrefs: hrefs, in: context)
+            for href in allHolds.keys { inventory.knownETags.removeValue(forKey: href) }
+            inventory.heldETags = allHolds.filter { $0.value.isCached }.mapValues(\.etag)
+            return inventory
         }
     }
 
@@ -1146,25 +1275,35 @@ actor SyncEngine {
     }
 
     private func applyPullBodies(_ bodies: [CalDAVClient.RemoteTask], writer: SyncInboundBatchWriter,
-                                 months: Int, repairCategories: Bool, cache: ICalendarParser.FormatterCache) async throws {
+                                 months: Int, repairCategories: Bool, cache: ICalendarParser.FormatterCache,
+                                 preservesNextcloudOriginalsAsOpaque: Bool) async throws -> [CalDAVClient.RemoteTask] {
         try Task.checkCancellation()
-        let parsed = try bodies.map { resource in
-            try SyncBodyValidation.parse(resource, using: cache)
+        SyncLog.current?.record(.decoding(bodies.count))
+        var parsed: [ParsedRemoteTask] = []
+        var accepted: [CalDAVClient.RemoteTask] = []
+        for body in bodies {
+            let resource = try SyncBodyValidation.classify(body, using: cache,
+                preservesNextcloudOriginalsAsOpaque: preservesNextcloudOriginalsAsOpaque)
+            parsed.append(resource)
+            if resource.shape != .malformed { accepted.append(body) }
         }
         for chunk in Self.inboundApplyChunks(parsed) {
             try Task.checkCancellation()
+            SyncLog.current?.record(.saving(chunk.count))
             if let commit = try await writer.apply(chunk, months: months, repairCategories: repairCategories) {
                 publishBatch(commit)
             }
+            SyncLog.current?.record(.saved(chunk.count))
             await Task.yield()
         }
+        return accepted
     }
 
     private func markPullBodiesAccounted(_ resources: [CalDAVClient.RemoteTask], id: String,
         scope: TaskPhotoOwnership.Scope, container: ModelContainer) async throws {
         try Task.checkCancellation()
         try await MainActor.run {
-            try BackgroundRunBudget.protectingCurrent {
+            try SyncStoreWriteAdmission.protecting {
                 _ = try scope.requireList(in: ModelContext(container))
                 try SyncImportCheckpoint.markAccounted(resources, id: id, container: container)
             }
@@ -1177,7 +1316,7 @@ actor SyncEngine {
             try Task.checkCancellation()
             let batch = Array(hrefs[start..<min(start + 100, hrefs.count)])
             try await MainActor.run {
-                try BackgroundRunBudget.protectingCurrent {
+                try SyncStoreWriteAdmission.protecting {
                     _ = try scope.requireList(in: ModelContext(container))
                     try SyncImportCheckpoint.removeAccounted(batch, id: id, container: container)
                 }
@@ -1194,7 +1333,7 @@ actor SyncEngine {
                                      scope: TaskPhotoOwnership.Scope, container: ModelContainer) async throws {
         try Task.checkCancellation()
         try await MainActor.run {
-            try BackgroundRunBudget.protectingCurrent {
+            try SyncStoreWriteAdmission.protecting {
                 _ = try scope.requireList(in: ModelContext(container))
                 try SyncImportCheckpoint.commit(checkpoint, id: id, collectionPath: scope.collectionPath, container: container)
             }
@@ -1372,7 +1511,8 @@ actor SyncEngine {
     private static let categoriesCatchUpKeyPrefix = "categoriesCaughtUp."
 
     private static func isDefinitiveCollectionDenial(_ error: Error) -> Bool {
-        guard let error = error as? CalDAVError else { return false }
+        let reportError = error as? SyncFailure.TaskReportError
+        guard let error = reportError?.underlying ?? (error as? CalDAVError) else { return false }
         switch error {
         case .forbidden, .notFound: return true
         default: return false
@@ -1437,13 +1577,31 @@ actor SyncEngine {
     /// a collection REPORT before removing previews or cached originals.
     private func pullCalendarCheckingPhotoAccess(remoteCal: CalDAVClient.RemoteCalendar,
         scope: TaskPhotoOwnership.Scope, credentials: CalDAVClient.Credentials,
-        container: ModelContainer, months: Int, repairCategories: Bool) async throws -> CalendarPullResult {
+        container: ModelContainer, months: Int, repairCategories: Bool,
+        checksNextcloudPhotoAccess: Bool) async throws -> CalendarPullResult {
+        let before = lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount
         do {
             return try await pullCalendar(remoteCal: remoteCal, resourceScope: scope,
                 credentials: credentials, container: container, months: months,
-                repairCategories: repairCategories)
+                repairCategories: repairCategories, preservesNextcloudOriginalsAsOpaque: !checksNextcloudPhotoAccess)
+        } catch SyncCollectionPuller.PullError.unavailableMember(let status, let reportResponseStatus) {
+            try requirePhotoProbeScope(scope, container: container)
+            let cause: CalDAVError = status == 403 ? .forbidden : status == 404 ? .notFound : .serverError(statusCode: status)
+            try recordOperationFailure(SyncFailure.TaskReportError(stage: .download, responseStatus: reportResponseStatus, underlying: cause))
+            let after = lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount
+            return CalendarPullResult(changed: before != after, didPull: false, finishedCategoryRepair: false)
+        } catch SyncCollectionPuller.PullError.localSizeLimitedMember {
+            try requirePhotoProbeScope(scope, container: container)
+            try recordOperationFailure(DAVResponseLimitError())
+            let after = lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount
+            return CalendarPullResult(changed: before != after, didPull: false, finishedCategoryRepair: false)
+        } catch SyncCollectionPuller.PullError.sizeLimitedMember {
+            try requirePhotoProbeScope(scope, container: container)
+            try recordOperationFailure(CalDAVError.serverError(statusCode: 413))
+            let after = lastOutcome.importedCount + lastOutcome.updatedCount + lastOutcome.deletedCount
+            return CalendarPullResult(changed: before != after, didPull: false, finishedCategoryRepair: false)
         } catch {
-            guard Self.isDefinitiveCollectionDenial(error) else { throw error }
+            guard checksNextcloudPhotoAccess, Self.isDefinitiveCollectionDenial(error) else { throw error }
             try requirePhotoProbeScope(scope, container: container)
             do {
                 _ = try await calDAVClient.fetchTaskManifest(baseURL: scope.serverBaseURL,
@@ -1493,12 +1651,15 @@ actor SyncEngine {
             guard let captured = request.photoScope else { throw SyncResourceState.Hold.needsRevalidation }
             let access = PhotoServerAccess(baseURL: baseURL, username: credentials.username,
                 password: credentials.password)
-            let expectedSource = AccountCredentialScope(id: captured.accountID, serverBaseURL: captured.serverBaseURL,
-                                                        username: captured.username)
-            let runScope = AccountCredentialScope(id: runAccountID, serverBaseURL: baseURL,
-                                                  username: credentials.username)
+            let expectedSource = try await MainActor.run {
+                let list = try captured.requireList(in: ModelContext(container))
+                guard let account = list.account else { throw AccountCredentialDeferral.staleAccount }
+                return AccountCredentialScope(account)
+            }
             let sourceAccess: PhotoServerAccess
-            if request.sourceAccountID == runAccountID && expectedSource == runScope {
+            if expectedSource.id == runAccountID,
+               expectedSource.serverBaseURL.utf8.elementsEqual(baseURL.utf8),
+               expectedSource.username.utf8.elementsEqual(credentials.username.utf8) {
                 sourceAccess = access
             } else if request.sourceListID != nil {
                 sourceAccess = try await taskPhotoSync.sourceAccess(accountID: request.sourceAccountID,
@@ -1512,12 +1673,28 @@ actor SyncEngine {
                 baseURL: sourceAccess.baseURL, username: sourceAccess.username, password: sourceAccess.password)
             do {
                 if credentialGate.shouldSkip(sourceAuthScope) { throw CalDAVError.unauthorized }
+                if expectedSource.mode == .caldav, request.sourceListID != nil {
+                    let scope = ListAccountScope(credentials: expectedSource)
+                    let discovery = CalDAVDiscovery(client: calDAVClient, validateAccount: {
+                        try await self.requireLiveAccount(scope.id, container: container, matching: scope)
+                    }, validateRequestAttempts: true)
+                    let result = try await discoverCalendars(discovery, account: scope,
+                        credentials: .init(username: sourceAccess.username, password: sourceAccess.password),
+                        context: ModelContext(container))
+                    let base = URL(string: sourceAccess.baseURL)
+                    guard let source = URL(string: captured.collectionPath, relativeTo: base)?.absoluteURL,
+                          result.calendars.live.contains(where: {
+                              guard let candidate = URL(string: $0.href, relativeTo: base)?.absoluteURL else { return false }
+                              return CalDAVDiscovery.sameCollection(source, candidate)
+                          }) else { throw SyncResourceState.Hold.needsRevalidation }
+                }
                 let resource = try await captureServerDeferrals(accountID: request.sourceAccountID) {
                     try await calDAVClient.fetchTask(baseURL: sourceAccess.baseURL,
                         taskPath: try SyncResourceState.canonical(request.href, scope: captured),
                         credentials: .init(username: sourceAccess.username, password: sourceAccess.password))
                 }
-                let parsed = try SyncBodyValidation.parse(resource, using: .init())
+                let parsed = try SyncBodyValidation.classify(resource, using: .init(),
+                    preservesNextcloudOriginalsAsOpaque: expectedSource.mode == .caldav)
                 if let change = try await TaskPhotoLegacyCatchUp.accept(parsed, taskID: taskID,
                     listID: expectedListID, accountID: expectedAccountID, expectedRequest: request,
                     responseScope: responseScope, container: container) { publishExternalChange(change) }
@@ -1542,7 +1719,7 @@ actor SyncEngine {
         _ task: TaskItem,
         expectedListID: String, expectedAccountID: String,
         calendarPath: String,
-        baseURL: String,
+        mode: AccountMode, baseURL: String,
         credentials: CalDAVClient.Credentials,
         modelContext: ModelContext
     ) async throws {
@@ -1554,17 +1731,13 @@ actor SyncEngine {
         guard let snapshot = try await MainActor.run(body: {
             try SyncPushAcknowledgement.snapshot(taskID: taskID, calendarPath: calendarPath, container: container, expectedListID: expectedListID, expectedAccountID: expectedAccountID)
         }) else { return }
-        let icsData = snapshot.payload
         let taskPath = snapshot.path
         let responseScope = TaskPhotoOwnership.Scope(accountID: expectedAccountID, listID: expectedListID,
             collectionPath: calendarPath, serverBaseURL: baseURL, username: credentials.username)
 
         do {
-            let newEtag = try await calDAVClient.putTask(
-                baseURL: baseURL, taskPath: taskPath, icsData: icsData,
-                etag: snapshot.etag, credentials: credentials) {
-                try await SyncPushAcknowledgement.validateWrite(snapshot, container: container, responseScope: responseScope)
-            }
+            let newEtag = try await SyncPushAcknowledgement.send(snapshot, with: calDAVClient, baseURL: baseURL,
+                credentials: credentials, scope: responseScope, now: now, container: container)
             try await MainActor.run {
                 try SyncPushAcknowledgement.acknowledge(snapshot, etag: newEtag, container: container)
             }
@@ -1591,7 +1764,8 @@ actor SyncEngine {
                     taskPath: taskPath,
                     credentials: credentials
                 )
-                let parsed = try SyncBodyValidation.parse(refreshed, using: .init())
+                let parsed = try SyncBodyValidation.classify(refreshed, using: .init(),
+                    preservesNextcloudOriginalsAsOpaque: mode == .caldav)
                 let change = try await MainActor.run {
                     try SyncPushAcknowledgement.applyConflict(snapshot, resource: parsed, container: container,
                         responseScope: .init(accountID: expectedAccountID, listID: expectedListID,
@@ -1603,23 +1777,13 @@ actor SyncEngine {
                 if let retry = try await SyncPushAcknowledgement.snapshot(taskID: taskID,
                     calendarPath: calendarPath, container: container,
                     expectedListID: expectedListID, expectedAccountID: expectedAccountID) {
-                    let etag = try await calDAVClient.putTask(baseURL: baseURL, taskPath: retry.path,
-                        icsData: retry.payload, etag: retry.etag, credentials: credentials) {
-                        try await SyncPushAcknowledgement.validateWrite(retry, container: container, responseScope: responseScope)
-                    }
+                    let etag = try await SyncPushAcknowledgement.send(retry, with: calDAVClient, baseURL: baseURL,
+                        credentials: credentials, scope: responseScope, now: now, container: container)
                     try await SyncPushAcknowledgement.acknowledge(retry, etag: etag, container: container)
                 }
             case .localWins:
-                // Retry PUT without If-Match (force overwrite)
-                let newEtag = try await calDAVClient.putTask(
-                    baseURL: baseURL,
-                    taskPath: taskPath,
-                    icsData: icsData,
-                    etag: snapshot.etag,
-                    credentials: credentials
-                ) {
-                    try await SyncPushAcknowledgement.validateWrite(snapshot, container: container, responseScope: responseScope)
-                }
+                let newEtag = try await SyncPushAcknowledgement.send(snapshot, with: calDAVClient, baseURL: baseURL,
+                    credentials: credentials, scope: responseScope, now: now, container: container)
                 try await MainActor.run {
                     try SyncPushAcknowledgement.acknowledge(snapshot, etag: newEtag, container: container)
                 }
@@ -1633,8 +1797,9 @@ actor SyncEngine {
     private func pushDeletion(
         _ taskID: String,
         expectedListID: String, expectedAccountID: String,
-        baseURL: String,
+        mode: AccountMode, baseURL: String,
         credentials: CalDAVClient.Credentials,
+        syncWindowMonths: Int,
         container: ModelContainer
     ) async throws {
         try await catchUpLegacyTask(taskID: taskID, expectedListID: expectedListID,
@@ -1643,15 +1808,19 @@ actor SyncEngine {
         guard let snapshot = try await SyncPushAcknowledgement.deletionSnapshot(taskID: taskID, container: container,
             expectedListID: expectedListID, expectedAccountID: expectedAccountID) else { return }
         if let href = snapshot.href, !href.isEmpty {
-            guard snapshot.resourceProof?.scope.serverBaseURL == baseURL,
-                  snapshot.resourceProof?.scope.username == credentials.username else { throw SyncResourceState.Hold.needsRevalidation }
+            guard let proof = snapshot.resourceProof, proof.scope.serverBaseURL == baseURL,
+                  proof.scope.username == credentials.username else { throw SyncResourceState.Hold.needsRevalidation }
             do {
-                guard let target = snapshot.resourceProof?.href else { throw SyncResourceState.Hold.needsRevalidation }
-                try await calDAVClient.deleteTask(baseURL: baseURL, taskPath: target, etag: snapshot.etag,
+                try await calDAVClient.deleteTask(baseURL: baseURL, taskPath: proof.href, etag: snapshot.etag,
                     credentials: credentials) {
                     try await SyncPushAcknowledgement.validateDeletion(snapshot, container: container)
                 }
             } catch is SupersededTaskDeletion {
+                return
+            } catch CalDAVError.conflict where snapshot.isUserDeletion {
+                let change = try await recoverDeletion(snapshot, proof: proof, credentials: credentials, mode: mode,
+                    syncWindowMonths: syncWindowMonths, container: container)
+                if let change { publishExternalChange(change) }
                 return
             }
         }
@@ -1659,6 +1828,30 @@ actor SyncEngine {
         if let change = try await SyncPushAcknowledgement.acknowledgeDeletion(snapshot, container: container) {
             publishExternalChange(change)
         }
+    }
+
+    private func recoverDeletion(_ snapshot: SyncDeleteSnapshot, proof: SyncResourceState,
+                                 credentials: CalDAVClient.Credentials, mode: AccountMode, syncWindowMonths: Int,
+                                 container: ModelContainer) async throws -> SyncChange? {
+        let remote: CalDAVClient.RemoteTask
+        do {
+            remote = try await calDAVClient.fetchTask(baseURL: proof.scope.serverBaseURL, taskPath: proof.href,
+                credentials: credentials, requireStrongETag: true)
+        } catch CalDAVError.notFound {
+            // A server may hide a whole collection with a 404. Require member-level absence.
+            let missing = try await calDAVClient.confirmedMissingTaskHrefs(baseURL: proof.scope.serverBaseURL,
+                calendarPath: proof.scope.collectionPath, hrefs: [proof.href], credentials: credentials)
+            guard missing.contains(proof.href) else { throw SyncFailure.DeletionRecoveryIssue.absenceUnconfirmed }
+            return try await MainActor.run {
+                guard try SyncPushAcknowledgement.deletionSnapshot(taskID: snapshot.taskID, container: container,
+                    expectedListID: snapshot.listID, expectedAccountID: snapshot.accountID) == snapshot else { return nil }
+                return try SyncPushAcknowledgement.acknowledgeDeletion(snapshot, container: container)
+            }
+        }
+        let parsed = try SyncBodyValidation.classify(remote, using: .init(),
+            preservesNextcloudOriginalsAsOpaque: mode == .caldav)
+        return try await SyncPushAcknowledgement.resolveDeletionConflict(snapshot, resource: parsed,
+            syncWindowMonths: syncWindowMonths, container: container)
     }
 
     // MARK: - Queries
@@ -1708,22 +1901,47 @@ actor SyncEngine {
     // MARK: - Push Local Lists
 
     private struct ListAccountScope: Sendable {
-        let id: String
-        let serverBaseURL: String
-        let username: String
+        let credentials: AccountCredentialScope
+        var id: String { credentials.id }
+        var serverBaseURL: String { credentials.serverBaseURL }
+        var username: String { credentials.username }
+        var mode: AccountMode { credentials.mode }
 
         init(_ account: ServerAccount) {
-            id = account.id
-            serverBaseURL = account.serverBaseURL
-            username = account.username
+            self.init(credentials: AccountCredentialScope(account))
+        }
+
+        init(credentials: AccountCredentialScope) {
+            self.credentials = credentials
         }
 
         func matches(_ account: ServerAccount) -> Bool {
-            id == account.id && matchesRequest(baseURL: account.serverBaseURL, username: account.username)
+            credentials == AccountCredentialScope(account)
         }
 
         func matchesRequest(baseURL: String, username: String) -> Bool {
             serverBaseURL.utf8.elementsEqual(baseURL.utf8) && self.username.utf8.elementsEqual(username.utf8)
+        }
+    }
+
+    private func discoverCalendars(_ discovery: CalDAVDiscovery, account: ListAccountScope,
+                                   credentials: CalDAVClient.Credentials, context: ModelContext) async throws -> CalDAVDiscoveryResult {
+        switch account.mode {
+        case .nextcloud:
+            let address = try NextcloudDiscoverySeed.address(accountID: account.id,
+                serverURL: account.serverBaseURL, in: context)
+            return try await discovery.discover(address: address, credentials: credentials)
+        case .caldav:
+            let address = try CalDAVServerAddress.parse(account.serverBaseURL)
+            let result = try await discovery.discover(address: address, credentials: credentials)
+            guard let identity = account.credentials.calDAVIdentityURL,
+                  result.identityURL.absoluteString.utf8.elementsEqual(identity.utf8),
+                  (account.credentials.calDAVIsDirectCollection ?? false) == result.isDirectCollection else {
+                throw CalDAVAccountVerificationError.identityMismatch
+            }
+            return result
+        case .vault:
+            throw CancellationError()
         }
     }
 
@@ -1808,6 +2026,8 @@ actor SyncEngine {
     @MainActor
     private static func bindCreatedList(_ creation: CalDAVClient.CalendarCreation,
         snapshot: ListWriteSnapshot, baseURL: String, container: ModelContainer) throws -> Bool {
+        let section = try SyncStoreWriteAdmission.begin()
+        defer { section?.end() }
         try Task.checkCancellation()
         let context = ModelContext(container)
         context.autosaveEnabled = false
@@ -1880,7 +2100,7 @@ actor SyncEngine {
     @MainActor
     private static func applyDiscoveredListMetadata(_ remote: CalDAVClient.RemoteCalendar, listID: String,
         accountScope: ListAccountScope, container: ModelContainer) throws -> Bool {
-        let section = try BackgroundRunBudget.current?.beginCriticalSection()
+        let section = try SyncStoreWriteAdmission.begin()
         defer { section?.end() }
         try Task.checkCancellation()
         let context = ModelContext(container)
@@ -1928,6 +2148,8 @@ actor SyncEngine {
 
     @MainActor
     private static func acknowledgeListMetadata(_ snapshot: ListWriteSnapshot, container: ModelContainer) throws {
+        let section = try SyncStoreWriteAdmission.begin()
+        defer { section?.end() }
         try Task.checkCancellation()
         let context = ModelContext(container)
         context.autosaveEnabled = false

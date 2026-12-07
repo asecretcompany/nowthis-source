@@ -58,7 +58,7 @@ enum MoveDestinations {
     /// the server would refuse to remove it from there.
     static func canMove(_ task: TaskItem) -> Bool {
         guard task.modelContext != nil else { return false }
-        return task.taskList?.isReadOnly != true
+        return !task.isCalDAVSeriesReadOnly && task.taskList?.isReadOnly != true
     }
 
     @MainActor
@@ -276,6 +276,7 @@ struct MoveToListSheet: View {
                      comment: "Explains, before a subtask is moved to another list on its own, that it will no longer be a subtask there.")
             }
         }
+        .blocksTaskLinks()
     }
 
     private func choose(_ destination: MoveDestinations.Destination) {

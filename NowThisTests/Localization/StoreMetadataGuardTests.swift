@@ -596,10 +596,7 @@ struct StoreMetadataGuardTests {
             ("Needs Action", "description", false),
             ("In Progress", "description", false),
             ("Completed", "description", false),
-            // The 26.10.1 notes name Watch Drafts and the app's Spotlight setting.
-            // Validate the actual terms against the catalog of the surface that owns them.
-            ("Drafts", "release_notes", true),
-            ("Spotlight", "release_notes", false),
+            ("Radicale / CalDAV", "release_notes", false),
         ]
 
         // The English listing must quote the English, or the table is naming terms this listing
@@ -634,7 +631,7 @@ struct StoreMetadataGuardTests {
         }
 
         let expected = quoted.count * LocalizationCatalogFixture.translationLanguages.count
-        #expect(expected == 45, "Nine current feature names must be checked in all five translation languages")
+        #expect(expected == 40, "Eight current feature names must be checked in all five translation languages")
         #expect(checked == expected, "checked \(checked) of \(expected) term/locale pairs")
         #expect(wrong.isEmpty, """
             The listing calls a feature something the app does not:

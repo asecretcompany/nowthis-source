@@ -66,6 +66,13 @@ enum DueDateFormatter {
         return isDateOnly ? allDaySpoken(day) : day
     }
 
+    /// Optional-date overload for surfaces where a missing due date has no spoken value.
+    static func accessibilityLabel(for date: Date?, isDateOnly: Bool, timeZone: TimeZone = .current,
+                                   timedStyle: Date.FormatStyle? = nil) -> String? {
+        guard let date else { return nil }
+        return accessibilityLabel(date, isDateOnly: isDateOnly, timeZone: timeZone, timedStyle: timedStyle)
+    }
+
     /// Midnight UTC carries the civil day for DATE values. Timed instants render locally.
     static func formattingTimeZone(isDateOnly: Bool, localTimeZone: TimeZone) -> TimeZone {
         isDateOnly ? .gmt : localTimeZone

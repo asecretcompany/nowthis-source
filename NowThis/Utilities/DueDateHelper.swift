@@ -73,6 +73,15 @@ enum DueDateHelper {
         return utcCalendar.date(from: comps) ?? date
     }
 
+    /// Places an existing local wall-clock time on a chosen civil day.
+    static func replacingDay(of oldDate: Date, with day: Date, calendar: Calendar = .current) -> Date? {
+        let localCalendar = localCalendar(in: calendar)
+        if localCalendar.isDate(oldDate, inSameDayAs: day) { return oldDate }
+        let time = localCalendar.dateComponents([.hour, .minute, .second], from: oldDate)
+        return localCalendar.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0,
+                          second: time.second ?? 0, of: day)
+    }
+
     /// Builds a timed (date+time) due value on `date`'s local calendar day at
     /// `minutesSinceMidnight` minutes past local midnight.
     ///

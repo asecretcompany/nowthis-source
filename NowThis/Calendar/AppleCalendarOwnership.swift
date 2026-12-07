@@ -220,6 +220,16 @@ final class AppleCalendarOwnershipJournal {
         try destination(in: context())
     }
 
+    /// Find an agenda occurrence's owner through the existing exact item claim.
+    func agendaLink(item: String, destination: AppleCalendarOwnership.Destination) throws -> AppleCalendarOwnership.Link? {
+        let context = context()
+        guard let claim = try exact(itemID(scope: destination.scope, item: item), in: context, failure: .linkUncertain),
+              let taskID = claim.lastCTag, let link = try link(taskID: taskID, destination: destination, in: context),
+              link.event?.itemID == item else { return nil }
+        try verifyClaim(claim, link: link)
+        return link
+    }
+
     func loadLink(taskID: String) throws -> AppleCalendarOwnership.Link? {
         let context = context()
         guard let destination = try destination(in: context) else { return nil }

@@ -12,6 +12,7 @@ struct EisenhowerMatrixView: View {
 
     static let activeTasksPredicate = #Predicate<TaskItem> { !$0.isDeletedLocally && $0.parentTask == nil }
     @State private var allTasks: [TaskItem] = []
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.modelContext) private var modelContext
     @Environment(\.syncCommands) private var syncCommands
     @State private var selectedTask: SelectedTask?
@@ -32,48 +33,22 @@ struct EisenhowerMatrixView: View {
         NavigationStack {
             GeometryReader { geo in
                 let quadrants = classifyTasks()
-                // Clamp to 0: during transient layout passes geo.size can be < 36,
-                // which would make the cell dimensions negative and trip SwiftUI's
-                // "Invalid frame dimension (negative or non-finite)" runtime warning.
-                let cellWidth = max(0, (geo.size.width - 36) / 2)  // 12 padding each side + 12 gap
-                let cellHeight = max(0, (geo.size.height - 36) / 2)
-
-                VStack(spacing: 12) {
-                    // Row labels
-                    HStack(spacing: 12) {
-                        QuadrantCell(
-                            quadrant: .doFirst,
-                            tasks: quadrants.doFirst,
-                            width: cellWidth,
-                            height: cellHeight,
-                            onSelect: { selectedTask = SelectedTask($0) }
-                        )
-                        QuadrantCell(
-                            quadrant: .schedule,
-                            tasks: quadrants.schedule,
-                            width: cellWidth,
-                            height: cellHeight,
-                            onSelect: { selectedTask = SelectedTask($0) }
-                        )
-                    }
-                    HStack(spacing: 12) {
-                        QuadrantCell(
-                            quadrant: .delegate,
-                            tasks: quadrants.delegate,
-                            width: cellWidth,
-                            height: cellHeight,
-                            onSelect: { selectedTask = SelectedTask($0) }
-                        )
-                        QuadrantCell(
-                            quadrant: .eliminate,
-                            tasks: quadrants.eliminate,
-                            width: cellWidth,
-                            height: cellHeight,
-                            onSelect: { selectedTask = SelectedTask($0) }
-                        )
-                    }
+                let expanded = dynamicTypeSize.isAccessibilitySize || geo.size.height < 360
+                let groups = [
+                    MatrixGroup(quadrant: .doFirst, tasks: quadrants.doFirst),
+                    MatrixGroup(quadrant: .schedule, tasks: quadrants.schedule),
+                    MatrixGroup(quadrant: .delegate, tasks: quadrants.delegate),
+                    MatrixGroup(quadrant: .eliminate, tasks: quadrants.eliminate)
+                ]
+                let grid = MatrixGrid(groups: groups, expanded: expanded,
+                                      cellHeight: max(0, (geo.size.height - 36) / 2)) {
+                    selectedTask = SelectedTask($0)
                 }
-                .padding(12)
+                if expanded {
+                    ScrollView { grid }
+                } else {
+                    grid
+                }
             }
             .background(InboundQueryReader(descriptor: FetchDescriptor(predicate: Self.activeTasksPredicate)) { allTasks = $0 })
             .background(Color(.systemGroupedBackground))
@@ -223,13 +198,37 @@ private enum Quadrant {
     }
 }
 
+private struct MatrixGroup: Identifiable {
+    let quadrant: Quadrant
+    let tasks: [TaskGlanceRow]
+    var id: Quadrant { quadrant }
+}
+
+private struct MatrixGrid: View {
+    let groups: [MatrixGroup]
+    let expanded: Bool
+    let cellHeight: CGFloat
+    let onSelect: (TaskItem) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12),
+                                 count: expanded ? 1 : 2), spacing: 12) {
+            ForEach(groups) { group in
+                QuadrantCell(quadrant: group.quadrant, tasks: group.tasks,
+                             height: expanded ? nil : cellHeight, expanded: expanded, onSelect: onSelect)
+            }
+        }
+        .padding(12)
+    }
+}
+
 // MARK: - Quadrant Cell
 
 private struct QuadrantCell: View {
     let quadrant: Quadrant
     let tasks: [TaskGlanceRow]
-    let width: CGFloat
-    let height: CGFloat
+    let height: CGFloat?
+    var expanded = false
     let onSelect: (TaskItem) -> Void
 
     var body: some View {
@@ -256,8 +255,8 @@ private struct QuadrantCell: View {
             .padding(.bottom, 6)
 
             Text(quadrant.subtitle)
-                .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
 
@@ -277,21 +276,16 @@ private struct QuadrantCell: View {
                     Spacer()
                 }
                 Spacer()
+            } else if expanded {
+                MatrixTaskRows(tasks: tasks, tintColor: quadrant.tintColor, expanded: true, onSelect: onSelect)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(tasks) { row in
-                            MatrixTaskRow(data: row.data, tintColor: quadrant.tintColor) {
-                                onSelect(row.task)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    MatrixTaskRows(tasks: tasks, tintColor: quadrant.tintColor, expanded: false, onSelect: onSelect)
                 }
             }
         }
-        .frame(width: width, height: height)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
         .background(.background, in: RoundedRectangle(cornerRadius: 14))
         .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
         .overlay(
@@ -306,11 +300,31 @@ private struct QuadrantCell: View {
     }
 }
 
+private struct MatrixTaskRows: View {
+    let tasks: [TaskGlanceRow]
+    let tintColor: Color
+    let expanded: Bool
+    let onSelect: (TaskItem) -> Void
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(tasks) { row in
+                MatrixTaskRow(data: row.data, tintColor: tintColor, expanded: expanded) {
+                    onSelect(row.task)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+}
+
 // MARK: - Matrix Task Row
 
 struct MatrixTaskRow: View {
     let data: TaskGlanceData
     let tintColor: Color
+    var expanded = false
     let onTap: () -> Void
 
     var body: some View {
@@ -320,31 +334,45 @@ struct MatrixTaskRow: View {
                     .fill(tintColor.opacity(0.6))
                     .frame(width: 5, height: 5)
 
-                Text(verbatim: data.title)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .foregroundStyle(.primary)
-
-                Spacer(minLength: 2)
-
-                if let due = data.dueDate, let dueLabel = dueDateLabel() {
-                    Text(dueLabel)
-                        .font(.system(size: 9))
-                        .foregroundStyle(
-                            DueDateHelper.isOverdue(dueDate: due, isDateOnly: data.isDueDateOnly)
-                                ? .red : .secondary
-                        )
+                if expanded {
+                    VStack(alignment: .leading, spacing: 4) {
+                        title
+                        dueLabel
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    title
+                    Spacer(minLength: 2)
+                    dueLabel
                 }
             }
             .padding(.vertical, 4)
             .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .background(.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(verbatim: data.title))
-        .accessibilityValue(data.spokenAllDayDueDate() ?? "")
+        .accessibilityValue(DueDateFormatter.accessibilityLabel(for: data.dueDate, isDateOnly: data.isDueDateOnly) ?? "")
         .accessibilityHint("Double tap to open task details")
+    }
+
+    private var title: some View {
+        Text(verbatim: data.title)
+            .font(.caption)
+            .lineLimit(expanded ? nil : 1)
+            .fixedSize(horizontal: false, vertical: expanded)
+            .foregroundStyle(.primary)
+    }
+
+    @ViewBuilder private var dueLabel: some View {
+        if let due = data.dueDate, let label = dueDateLabel() {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(DueDateHelper.isOverdue(dueDate: due, isDateOnly: data.isDueDateOnly)
+                                 ? .red : .secondary)
+        }
     }
 
     func dueDateLabel(timeZone: TimeZone = .current) -> String? {

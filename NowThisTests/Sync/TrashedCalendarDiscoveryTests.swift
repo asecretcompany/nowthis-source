@@ -138,6 +138,34 @@ struct TrashedCalendarDiscoveryTests {
         #expect(result.live.map(\.displayName) == ["Medien - Bilder"])
     }
 
+    @Test("Only canonical Nextcloud trash layouts infer trashedness from href")
+    func trashbinInferenceIsProviderAndPositionBound() {
+        let cases: [(href: String, expected: Bool)] = [
+            ("/remote.php/dav/calendars/user%40example.test/trashbin/deleted/", true),
+            ("/remote.php/dav/trashbin/user/deleted/", true),
+            ("/cloud/remote.php/dav/calendars/user/trashbin/deleted/", true),
+            ("/remote.php/dav/calendars/user/trash%62in/deleted/", true),
+            ("/remote.php/dav/calendars/user/trashbin%2Fdeleted/", false),
+            ("/remote.php/dav/calendars/user/trashbin/", false),
+            ("/remote.php/dav/trashbin/", false),
+            ("/dav/calendars/user/trashbin/deleted/", false),
+            ("/trashbin/dav/calendars/user/tasks/", false),
+            ("/alice/trashbin/", false),
+            ("https://trashbin.example/dav/calendars/user/tasks/", false),
+            ("https://trashbin/alice/tasks/", false),
+            ("/remote.php/dav/calendars/trashbin/tasks/", false),
+            ("/remote.php/dav/principals/users/trashbin/", false),
+            ("/remote.php/dav/calendars/user/tasks/trashbin/", false),
+            ("/remote.php/%FF/dav/trashbin/user/deleted/", false),
+            ("/remote.php/dav/trashbin//deleted/", false)
+        ]
+
+        for testCase in cases {
+            #expect(CalDAVClient.isTrashbinHref(testCase.href) == testCase.expected,
+                    "Unexpected trash inference for \(testCase.href)")
+        }
+    }
+
     // MARK: - The deletion date
 
     /// Trashed-ness is decided by the marker being present, never by the date parsing. A format

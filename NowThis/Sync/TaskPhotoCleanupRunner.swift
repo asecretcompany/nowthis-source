@@ -137,7 +137,7 @@ actor TaskPhotoCleanupRunner {
         guard let row = try matchedUnreferencedRow(work, context: context, container: container) else { return }
         try Task.checkCancellation()
         context.delete(row)
-        try context.save()
+        try SyncStoreWriteAdmission.protecting { try context.save() }
     }
 
     @MainActor

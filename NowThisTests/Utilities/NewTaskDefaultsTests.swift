@@ -54,6 +54,20 @@ struct NewTaskDefaultsTests {
         #expect(calendar.isDate(due, inSameDayAs: tomorrow))
     }
 
+    @Test("All Day uses the local due day without a clock time and keeps the reminder")
+    func allDayDefaultKeepsTheSelectedDay() throws {
+        var localCalendar = Calendar(identifier: .gregorian)
+        localCalendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let evening = try #require(localCalendar.date(from: .init(year: 2026, month: 12, day: 5, hour: 23)))
+        let tomorrow = try #require(localCalendar.date(byAdding: .day, value: 1, to: evening))
+        let resolved = NewTaskDefaults.resolve(smartList: nil, rule: .tomorrow, reminderEnabled: true,
+            allDay: true, dueTimeMinutes: 9 * 60, now: evening, calendar: localCalendar)
+
+        #expect(resolved.isDueDateOnly)
+        #expect(resolved.dueDate == DueDateHelper.dateOnlyValue(for: tomorrow, calendar: localCalendar))
+        #expect(resolved.reminderOffset == 0)
+    }
+
     @Test("Next week rule yields a timed due date seven days out")
     func nextWeekRuleIsSevenDaysOut() {
         let resolved = NewTaskDefaults.resolve(

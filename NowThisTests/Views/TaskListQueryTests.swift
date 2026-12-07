@@ -109,4 +109,42 @@ struct TaskListQueryTests {
 
         #expect(Set(results.map(\.id)) == [rootR1.id, rootR2.id])
     }
+    @Test("Tag filtering keeps matching descendants and their ancestors, but hides other branches")
+    @MainActor
+    func tagFilterKeepsMatchingPaths() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let tag = Tag(name: "Work")
+        let root = TaskItem(title: "Root")
+        let branch = TaskItem(title: "Branch")
+        let match = TaskItem(title: "Match")
+        let sibling = TaskItem(title: "Sibling")
+        branch.parentTask = root
+        match.parentTask = branch
+        sibling.parentTask = root
+        match.tags = [tag]
+        for task in [root, branch, match, sibling] { context.insert(task) }
+        context.insert(tag)
+        try context.save()
+
+        let included = TaskListView.tagMatchingBranchIDs(from: root, tagID: tag.id)
+        #expect(included == Set([root.id, branch.id, match.id]))
+
+        func projection(collapsed: Set<String>) -> TaskListHierarchyProjection<TaskItem, String> {
+            TaskListHierarchyProjection(roots: [root], collapsedIDs: collapsed,
+                isVisible: { $0.modelContext != nil && included.contains($0.id) },
+                id: { $0.id }, orderedChildren: { $0.subtasks })
+        }
+        let expanded = projection(collapsed: [])
+        #expect(expanded.rows.map(\.id) == [root.id, branch.id, match.id])
+        #expect(expanded.rows.map(\.hasChildren) == [true, true, false])
+        #expect(projection(collapsed: [root.id]).rows.map(\.id) == [root.id])
+        #expect(projection(collapsed: [branch.id]).rows.map(\.id) == [root.id, branch.id])
+
+        root.tags = [tag]
+        #expect(TaskListView.tagMatchingBranchIDs(from: root, tagID: tag.id) == included)
+        match.tags = []
+        #expect(TaskListView.tagMatchingBranchIDs(from: root, tagID: tag.id) == [root.id])
+    }
+
 }

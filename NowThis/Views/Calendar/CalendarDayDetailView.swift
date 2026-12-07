@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftData
 
 /// Detail view showing all tasks due on a specific date.
 ///
@@ -9,19 +10,58 @@ struct CalendarDayDetailView: View {
     let date: Date
     let projection: CalendarTaskProjection
 
+    var selectedCalendars: Set<String> = []
+    var revision = 0
+    var reader = DeviceAgendaReader()
+    @Environment(\.modelContext) private var context
+    @Environment(\.calendar) private var calendar
+    @State private var result: CalendarAgendaResult?
+
+    init(date: Date, projection: CalendarTaskProjection, selectedCalendars: Set<String> = [],
+         revision: Int = 0, reader: DeviceAgendaReader = DeviceAgendaReader()) {
+        self.date = date
+        self.projection = projection
+        self.selectedCalendars = selectedCalendars
+        self.revision = revision
+        self.reader = reader
+    }
+
     var body: some View {
         let sections = projection.sections(on: date)
         let overdueTasks = sections.overdue
         let dueTasks = sections.due
+        let tasks = (overdueTasks + dueTasks).map(\.task)
+        let request = CalendarAgendaRequest(date: date, calendar: calendar, selection: selectedCalendars, revision: revision,
+                              tasks: selectedCalendars.isEmpty ? [] : tasks.map {
+                                  .init(id: $0.id, created: $0.createdDate, modified: $0.lastModifiedDate)
+                              })
+        let appointments = result?.appointments(for: request) ?? []
         return List {
+            if !appointments.isEmpty {
+                Section("Appointments") {
+                    ForEach(appointments) { appointment in
+                        VStack(alignment: .leading) {
+                            Text(verbatim: appointment.title)
+                            if appointment.allDay {
+                                Text("All-day").font(.caption)
+                                    .accessibilityValue(Text(date, format: .dateTime.weekday(.wide).month(.wide).day()))
+                            } else {
+                                Text(appointment.start..<max(appointment.start, appointment.end), format: .interval.day().month().hour().minute())
+                                    .font(.caption)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
             // Overdue carry-forward
             if !overdueTasks.isEmpty {
                 Section {
                     ForEach(overdueTasks) { row in
-                        NavigationLink(value: row.task) {
+                        let link = NavigationLink(value: row.task) {
                             OverdueTaskRow(data: row.data)
                         }
-                        .draggable(row.id)
+                        if row.data.isCalDAVSeriesReadOnly { link } else { link.draggable(row.id) }
                     }
                 } header: {
                     Label("Overdue", systemImage: "exclamationmark.triangle.fill")
@@ -31,7 +71,7 @@ struct CalendarDayDetailView: View {
 
             // Tasks due on selected date
             Section {
-                if dueTasks.isEmpty && overdueTasks.isEmpty {
+                if dueTasks.isEmpty && overdueTasks.isEmpty && appointments.isEmpty {
                     ContentUnavailableView {
                         Label("No Tasks", systemImage: "calendar")
                     } description: {
@@ -39,10 +79,10 @@ struct CalendarDayDetailView: View {
                     }
                 } else {
                     ForEach(dueTasks) { row in
-                        NavigationLink(value: row.task) {
+                        let link = NavigationLink(value: row.task) {
                             DayTaskRow(data: row.data)
                         }
-                        .draggable(row.id)
+                        if row.data.isCalDAVSeriesReadOnly { link } else { link.draggable(row.id) }
                     }
                 }
             } header: {
@@ -50,6 +90,13 @@ struct CalendarDayDetailView: View {
                     Text(date, format: .dateTime.weekday(.wide).month(.wide).day())
                 }
             }
+        }
+        .task(id: request) {
+            guard !request.selection.isEmpty else { return }
+            let (storeID, rows) = await reader.appointments(date: date, calendar: calendar, selected: request.selection)
+            guard !Task.isCancelled else { return }
+            let live = TaskListHelpers.liveModels(tasks, in: context)
+            result = CalendarAgendaResult(request: request, rows: CalendarAgendaMirrors.visible(rows, storeID: storeID, tasks: live, context: context))
         }
     }
 }

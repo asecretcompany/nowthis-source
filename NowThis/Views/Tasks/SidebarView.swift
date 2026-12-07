@@ -154,6 +154,7 @@ enum SidebarSection: String, Codable, CaseIterable, Identifiable {
 struct SidebarView: View {
 
     @State private var taskLists: [TaskList] = []
+    @Query private var accounts: [ServerAccount]
     let savedFilters: [SavedFilterSnapshot]
     let retrySavedFilters: (() -> Void)?
     @Binding var selection: SidebarSelection?
@@ -190,7 +191,7 @@ struct SidebarView: View {
         .navigationTitle("NowThis")
         .listStyle(.sidebar)
         .sheet(isPresented: $showingNewListSheet) {
-            NewListSheet()
+            NewListSheet().blocksTaskLinks()
         }
         .sheet(isPresented: $showingFilterBuilder) {
             FilterBuilderView()
@@ -215,6 +216,7 @@ struct SidebarView: View {
             UserListsSection(
                 taskLists: visibleTaskLists,
                 onDelete: deleteList,
+                canAddNew: accounts.isEmpty || accounts.contains { $0.modelContext != nil && !$0.isDeleted && $0.mode != .caldav },
                 onAddNew: { showingNewListSheet = true }
             )
         }
@@ -478,7 +480,7 @@ private struct TagsSidebarSection: View {
         }
         .background(InboundQueryReader(descriptor: FetchDescriptor<Tag>(sortBy: [SortDescriptor(\Tag.name)])) { tags = $0 })
         .sheet(isPresented: $showingNewTagSheet) {
-            NewTagSheet()
+            NewTagSheet().blocksTaskLinks()
         }
     }
 
@@ -631,6 +633,7 @@ private struct TaskListEntry: Identifiable {
 private struct UserListsSection: View {
     let taskLists: [TaskList]
     let onDelete: ([TaskList]) -> Void
+    let canAddNew: Bool
     let onAddNew: () -> Void
     @State private var editingList: TaskList?
 
@@ -656,6 +659,7 @@ private struct UserListsSection: View {
                     localized: "list.a11y.taskCount",
                     defaultValue: "\(entry.data.name), \(entry.data.taskCount) tasks",
                     comment: "VoiceOver label for a row that names a collection and how many tasks are in it. First placeholder is the name (a list, tag, smart list or board quadrant), second is the count."))
+                .deleteDisabled(entry.list.account?.mode == .caldav)
                 .contextMenu {
                     Button {
                         editingList = entry.list
@@ -666,15 +670,19 @@ private struct UserListsSection: View {
             }
             // Resolve offsets against the same array the rows came from — the
             // compactMap can drop an entry `taskLists` still has.
-            .onDelete { offsets in onDelete(offsets.map { entries[$0].list }) }
+            .onDelete { offsets in
+                onDelete(offsets.map { entries[$0].list }.filter { $0.modelContext != nil && $0.account?.mode != .caldav })
+            }
 
-            Button(action: onAddNew) {
-                Label("New List", systemImage: "plus.circle.fill")
-                    .foregroundStyle(.blue)
+            if canAddNew {
+                Button(action: onAddNew) {
+                    Label("New List", systemImage: "plus.circle.fill")
+                        .foregroundStyle(.blue)
+                }
             }
         }
         .sheet(item: $editingList) { list in
-            EditListSheet(list: list)
+            EditListSheet(list: list).blocksTaskLinks()
         }
     }
 }
@@ -740,7 +748,8 @@ private struct NewListSheet: View {
 
         // Attach to first account
         let accounts = (try? modelContext.fetch(FetchDescriptor<ServerAccount>())) ?? []
-        list.account = accounts.first
+        list.account = accounts.first { $0.mode != .caldav }
+        guard accounts.isEmpty || list.account != nil else { return }
 
         modelContext.insert(list)
         guard ViewPersistence.saveOrReport(in: modelContext, errorState: errorState) else { return }
@@ -789,6 +798,8 @@ private struct EditListSheet: View {
         }
     }
 
+    private var canEditMetadata: Bool { list.account?.mode != .caldav }
+
     private var editor: some View {
         NavigationStack {
             Form {
@@ -836,7 +847,7 @@ private struct EditListSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { saveChanges() }
-                        .disabled(listName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(canEditMetadata && listName.trimmingCharacters(in: .whitespaces).isEmpty)
                         .fontWeight(.semibold)
                 }
             }
@@ -846,15 +857,15 @@ private struct EditListSheet: View {
 
     private func saveChanges() {
         let trimmed = listName.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
+        guard !canEditMetadata || !trimmed.isEmpty else { return }
         // Name and colour are CalDAV properties and have to reach the server, or the next
         // sync's discovery pass reads the old ones back over them. The two default-rule
         // columns below are local app configuration and are deliberately not flagged.
-        if list.name != trimmed || list.colorHex != selectedColor {
+        if canEditMetadata, list.name != trimmed || list.colorHex != selectedColor {
             list.isMetadataDirty = true
+            list.name = trimmed
+            list.colorHex = selectedColor
         }
-        list.name = trimmed
-        list.colorHex = selectedColor
         list.defaultDueDateRuleRaw = dueDateRuleRaw.isEmpty ? nil : dueDateRuleRaw
         list.defaultReminderModeRaw = reminderModeRaw.isEmpty ? nil : reminderModeRaw
         guard ViewPersistence.saveOrReport(in: modelContext, errorState: errorState) else { return }
