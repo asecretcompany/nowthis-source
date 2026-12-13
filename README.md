@@ -18,7 +18,7 @@
 > [!IMPORTANT]  
 > **NowThis is built natively in Swift, SwiftUI, and SwiftData.**
 
-NowThis is a local-first iOS task manager with CalDAV sync, including Nextcloud. It supports tasks, geofence reminders, and linked journal entries.
+NowThis is a local-first iOS task manager with CalDAV sync for Nextcloud and Radicale. It supports tasks, geofence reminders, and linked journal entries.
 
 ## Feature Highlights
 
@@ -29,14 +29,14 @@ NowThis is a local-first iOS task manager with CalDAV sync, including Nextcloud.
 * 📍 **Geofence Reminders:** Location-based task notifications (e.g., "Remind me when I get home").
 * 🔄 **Reliable CalDAV Sync:** Robust background sync with ETag-based inbound change detection; server-side edits and reorders reach your device and widget, manual ordering round-trips with Nextcloud, and large imports show progress and resume after an interruption.
 * ⌚ **Apple Watch:** Today's and overdue tasks pushed live from your iPhone, with complications for your watch face.
-* 🌍 **Six Languages:** English, German, Spanish, French, Italian, and Dutch across the app, widgets, and Apple Watch.
+* 🌍 **[Supported Languages](https://opensource.nowthis.app/#supported-languages)**
 * 📝 **Journal Links:** Attach journal entries to tasks for extended context.
 * ⚡ **Native App:** Built with SwiftUI and SwiftData.
 
 ## Installation
 
 ### For Users
-NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. Current release: **26.12** (build 8).
+NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. The current App Store release is **26.12.1** (build 11). See [project.yml](project.yml) for the public source version and build number.
 
 Optional **NowThis Supporter** (monthly, annual, or lifetime) adds Apple Watch task completion and voice quick-add, plus Supporter app icons. Browsing tasks and complications on the watch are always free. Earlier NowThis Pro purchases became Lifetime Supporter.
 
@@ -86,6 +86,10 @@ yy.mm[.v]     e.g. 26.8  →  August 2026
 * The build number (`CURRENT_PROJECT_VERSION`) is a single counter that increases across releases. TestFlight orders builds by it.
 
 `1.0.5` was the last release under the old sequential scheme; `26.8` is the first under calendar versioning. The jump is deliberate, not a mis-tagged release.
+
+### Updating the OSS page languages
+
+When publishing source with localization changes, run `node scripts/update-supported-languages.mjs` and commit the refreshed `index.html` with the catalog. The list comes from the app’s string catalog, including its source language. Run `node scripts/update-supported-languages.mjs --check` to verify the page matches the catalog.
 
 ## Contributing
 

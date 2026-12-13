@@ -5,11 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
     <title>NowThis Developer Docs | NowThis</title>
-    <meta name="description" content="Privacy-first, self-hosted CalDAV task manager for iOS.">
+    <meta name="description" content="Privacy-first CalDAV task manager for iOS with Nextcloud and Radicale support.">
     <link rel="canonical" href="https://opensource.nowthis.app/">
 
     <meta property="og:title" content="NowThis Developer Docs">
-    <meta property="og:description" content="Privacy-first, self-hosted CalDAV task manager for iOS.">
+    <meta property="og:description" content="Privacy-first CalDAV task manager for iOS with Nextcloud and Radicale support.">
     <meta property="og:url" content="https://opensource.nowthis.app/">
     <meta property="og:site_name" content="NowThis">
     <meta property="og:type" content="website">
@@ -25,7 +25,7 @@
 
     <header class="page-header" role="banner">
       <h1 class="project-name">NowThis Developer Docs</h1>
-      <h2 class="project-tagline">Privacy-first, self-hosted CalDAV task manager for iOS.</h2>
+      <h2 class="project-tagline">Privacy-first CalDAV task manager for iOS with Nextcloud and Radicale support.</h2>
       <a href="https://github.com/asecretcompany/nowthis-source" class="btn">View on GitHub</a>
       <a href="https://github.com/asecretcompany/nowthis-source/blob/main/LICENSE" class="btn">GPLv3 License</a>
     </header>
@@ -35,6 +35,27 @@
 
       <p>This site provides technical guidance for developers looking to build, fork, or
       contribute to the NowThis iOS client.</p>
+
+      <h2 id="supported-languages">Supported Languages</h2>
+
+      <p id="app-languages">Dutch, English, French, German, Italian, and Spanish.</p>
+
+      <h2 id="whats-new-in-26121">What's New in 26.12.1</h2>
+
+      <p>NowThis 26.12.1 (build 11) is available on the
+      <a href="https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227">App Store</a>.</p>
+
+      <ul>
+        <li>Start a Pomodoro or Deep Work session from a task. Pause or resume from its Live
+        Activity, or control the timer from Apple Watch when your iPhone is reachable.</li>
+        <li>Import, preview, and keep custom themes for free. NowThis Supporter lets you keep
+        built-in themes and use optional monospace type. All three yearly Supporter amounts
+        include the same features.</li>
+        <li>Tasks added to a new list upload in the same sync that creates the list on the
+        server. Tap Show More on a sync warning to see affected tasks and lists and share
+        diagnostics. Task and list names stay on your device.</li>
+        <li>On iPhone, tap the selected Tasks tab again to return to your lists and tags.</li>
+      </ul>
 
       <h2 id="whats-new-in-2612">What's New in 26.12</h2>
 
@@ -267,8 +288,8 @@
 
       <h2 id="sync-deep-dive">Sync Deep Dive</h2>
 
-      <p>Our sync engine communicates with any standard CalDAV server (with first-class support for
-      Nextcloud). It uses a pull-then-push strategy:</p>
+      <p>NowThis syncs tasks with Nextcloud and Radicale over CalDAV. It pulls remote changes
+      before pushing local changes.</p>
 
       <ol>
         <li>Fetch latest changes via <code>REPORT</code> requests.</li>
