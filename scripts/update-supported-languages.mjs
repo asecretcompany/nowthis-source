@@ -1,6 +1,16 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
 
-const catalog = JSON.parse(readFileSync(new URL('../NowThis/Localizable.xcstrings', import.meta.url), 'utf8'));
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { check: { type: 'boolean' } },
+});
+if (positionals.length !== 1) {
+  console.error('Usage: node scripts/update-supported-languages.mjs <release catalog> [--check]');
+  process.exit(1);
+}
+
+const catalog = JSON.parse(readFileSync(positionals[0], 'utf8'));
 const languages = new Set([catalog.sourceLanguage]);
 
 for (const entry of Object.values(catalog.strings)) {
@@ -12,7 +22,7 @@ for (const entry of Object.values(catalog.strings)) {
 
 const displayNames = new Intl.DisplayNames('en', { type: 'language', fallback: 'none' });
 const names = [...languages].map(language => {
-  const name = displayNames.of(language);
+  const name = language === 'zh-Hant-HK' ? 'Traditional Chinese (Hong Kong)' : displayNames.of(language);
   if (!name) throw new Error(`No English display name for ${language}`);
   return name;
 });
@@ -26,9 +36,9 @@ const languageList = /(<p id="app-languages">)[^<]*(<\/p>)/;
 if (!languageList.test(page)) throw new Error('Missing app language paragraph in index.html');
 const updatedPage = page.replace(languageList, (_, open, close) => `${open}${list}.${close}`);
 
-if (process.argv.includes('--check')) {
+if (values.check) {
   if (updatedPage !== page) {
-    console.error('Run node scripts/update-supported-languages.mjs to refresh the app languages.');
+    console.error('Run the updater on the release catalog without --check to refresh the app languages.');
     process.exitCode = 1;
   }
 } else if (updatedPage !== page) {

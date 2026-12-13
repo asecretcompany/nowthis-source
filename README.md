@@ -36,7 +36,7 @@ NowThis is a local-first iOS task manager with CalDAV sync for Nextcloud and Rad
 ## Installation
 
 ### For Users
-NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. The current App Store release is **26.12.1** (build 11). See [project.yml](project.yml) for the public source version and build number.
+NowThis is available on the [App Store](https://apps.apple.com/us/app/nowthis-tasks-for-nextcloud/id6772790227) — a one-time $4.99 purchase with every iPhone feature included. The current App Store release is **26.12.1** (build 11). **26.12.2** (build 13) is being submitted as a language-only update. See [project.yml](project.yml) for the public source version and build number.
 
 Optional **NowThis Supporter** (monthly, annual, or lifetime) adds Apple Watch task completion and voice quick-add, plus Supporter app icons. Browsing tasks and complications on the watch are always free. Earlier NowThis Pro purchases became Lifetime Supporter.
 
@@ -89,7 +89,13 @@ yy.mm[.v]     e.g. 26.8  →  August 2026
 
 ### Updating the OSS page languages
 
-When publishing source with localization changes, run `node scripts/update-supported-languages.mjs` and commit the refreshed `index.html` with the catalog. The list comes from the app’s string catalog, including its source language. Run `node scripts/update-supported-languages.mjs --check` to verify the page matches the catalog.
+When preparing release notes for an update that adds languages, pass the submission build’s app string catalog to the updater. Use the catalog from the release checkout so the page reflects the submitted app.
+
+```sh
+node scripts/update-supported-languages.mjs /path/to/release/NowThis/Localizable.xcstrings
+```
+
+Add `--check` to verify that the page matches that catalog. Commit the updated `index.html`.
 
 ## Contributing
 
